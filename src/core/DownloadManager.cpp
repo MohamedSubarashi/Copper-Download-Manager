@@ -6,6 +6,7 @@
 #include "utils/YtDlpManager.h"
 #include "utils/UrlDetector.h"
 #include "utils/FileNameSanitizer.h"
+#include "utils/InjectedHeaders.h"
 #include "db/DatabaseManager.h"
 #include <QFileInfo>
 #include <QFile>
@@ -154,13 +155,17 @@ static QString resolveConflictPath(const QString& path) {
     return path;
 }
 
-int DownloadManager::addDownload(const QString& url, const QString& path, const QString& type, int chunks, const QString& audioFormat) {
-    if (!isFileFormatAllowed(url)) {
+int DownloadManager::addDownload(const QString& url, const QString& path, const QString& type, int chunks,
+                                 const QString& audioFormat,
+                                 const QMap<QByteArray, QByteArray>& extraHeaders,
+                                 bool bypassFilter) {
+    if (!bypassFilter && !isFileFormatAllowed(url)) {
         Logger::instance().info("Download blocked by file-format filter: " + url);
         return -1;
     }
 
-    Logger::instance().info("Adding download: " + url + " Type: " + type + " Format: " + audioFormat);
+    Logger::instance().info("Adding download: " + url + " Type: " + type + " Format: " + audioFormat +
+                            " Headers: " + InjectedHeaders::redactedSummary(extraHeaders));
 
     DownloadItem item;
     item.id = nextId++;
@@ -229,6 +234,7 @@ int DownloadManager::addDownload(const QString& url, const QString& path, const 
 
     int id = item.id;
     downloads[id] = item;
+    injectedHeaders.insert(id, extraHeaders);
 
     DatabaseManager::instance().addDownload(item);
     emit downloadAdded(id, item.filePath, type, false);
@@ -246,7 +252,8 @@ int DownloadManager::addDownload(const QString& url, const QString& path, const 
             createChunkedDownloaderFor(id, false);
         } else if (type == "YtDlp") {
             downloads[id].status = "Downloading";
-            YtDlpManager::instance().startDownload(url, item.filePath, id, item.audioFormat);
+            YtDlpManager::instance().startDownload(url, item.filePath, id, item.audioFormat,
+                                                   injectedHeaders.value(id));
             emit statusChanged(id, "Downloading");
         } else if (type == "Torrent") {
             downloads[id].status = "Downloading";
@@ -301,6 +308,59 @@ int DownloadManager::addDownload(const QString& url, const QString& path, const 
     return id;
 }
 
+int DownloadManager::addInjectedFileBytes(const QString& url, const QString& filename, const QString& path,
+                                          const QByteArray& bytes) {
+    const QString fallback = QStringLiteral("download_") + QString::number(nextId);
+    QString name = sanitizeFileName(filename, fallback);
+    if (name.isEmpty()) name = fallback;
+
+    QString target = path;
+    if (path.isEmpty()) {
+        target = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/" + name;
+    } else if (QDir(path).exists() || path.endsWith('/') || path.endsWith('\\')) {
+        target = QDir::cleanPath(path) + "/" + name;
+    }
+    // A caller-supplied full file path is honored as-is; only the file name in
+    // the UI is sanitized so it can never become a path traversal on display.
+    if (!QDir(target).exists() && QFile::exists(target)) {
+        target = resolveConflictPath(target);
+        name = QFileInfo(target).fileName();
+    }
+    QDir().mkpath(QFileInfo(target).absolutePath());
+
+    QFile file(target);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+        file.write(bytes) != bytes.size()) {
+        Logger::instance().error("Injected blob write failed: " + target);
+        file.remove();
+        return -1;
+    }
+    file.close();
+
+    DownloadItem item;
+    item.id = nextId++;
+    item.url = url;
+    item.fileName = name;
+    item.filePath = target;
+    item.type = QStringLiteral("HTTP");
+    item.status = QStringLiteral("Completed");
+    item.addedAt = QDateTime::currentDateTime();
+    item.completedAt = item.addedAt;
+    item.downloadedSize = bytes.size();
+    item.totalSize = bytes.size();
+    item.progress = 100.0;
+
+    const int id = item.id;
+    downloads[id] = item;
+    DatabaseManager::instance().addDownload(item);
+    emit downloadAdded(id, item.filePath, item.type, false);
+    emit downloadFinished(id);
+    emit statusChanged(id, QStringLiteral("Completed"));
+    Logger::instance().info("Stored browser blob/data download: " + target + " (" +
+                            QString::number(bytes.size()) + " bytes)");
+    return id;
+}
+
 void DownloadManager::createChunkedDownloaderFor(int id, bool resumeFromSaved) {
     if (!downloads.contains(id)) return;
 
@@ -323,6 +383,7 @@ void DownloadManager::createChunkedDownloaderFor(int id, bool resumeFromSaved) {
     DownloadItem& item = downloads[id];
 
     ChunkedDownloader* downloader = new ChunkedDownloader(this);
+    downloader->setRequestHeaders(injectedHeaders.value(id));
 
     connect(downloader, &ChunkedDownloader::downloadProgress, this, &DownloadManager::onChunkProgress);
     connect(downloader, &ChunkedDownloader::downloadFinished, this, &DownloadManager::onChunkFinished);
@@ -917,7 +978,8 @@ void DownloadManager::resumeDownload(int id) {
         if (YtDlpManager::instance().isRunning(id)) {
             YtDlpManager::instance().resumeDownload(id);
         } else {
-            YtDlpManager::instance().startDownload(item.url, item.filePath, id, item.audioFormat);
+            YtDlpManager::instance().startDownload(item.url, item.filePath, id, item.audioFormat,
+                                                   injectedHeaders.value(id));
         }
     } else if (item.type == "Torrent") {
         QString sourceUrl = item.torrentSourceUrl.isEmpty() ? item.url : item.torrentSourceUrl;
@@ -1107,6 +1169,7 @@ void DownloadManager::removeDownload(int id) {
 
     DatabaseManager::instance().removeDownload(id);
     downloads.remove(id);
+    injectedHeaders.remove(id);
 
     emit downloadRemoved(id);
 }
@@ -1637,7 +1700,8 @@ void DownloadManager::startYtDlpPlaylistJob(int jobId) {
 
     YtDlpManager::instance().startPlaylistJob(jobId, job.url, job.filePath,
                                               ytDlpPlaylistJobWidth(jobId), format, fragments,
-                                              selected, job.trackNumbers);
+                                              selected, job.trackNumbers,
+                                              injectedHeaders.value(jobId));
 }
 
 void DownloadManager::markJobChildrenFromDisk(int jobId, bool includePaused) {

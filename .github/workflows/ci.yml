@@ -17,7 +17,7 @@ jobs:
         run: python tests/validate_extensions.py
       - name: Translation catalogs (app .ts + extension _locales)
         run: python tools/check_translations.py
-      - name: Version consistency (1.0.0 single source)
+      - name: Version consistency (1.0.1 single source)
         run: python tools/check_version_consistency.py
 
   build-windows:
@@ -331,7 +331,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          # 1.0.0 ships exactly one asset: the Windows setup exe. No zip, no
+          # 1.0.1 ships exactly one asset: the Windows setup exe. No zip, no
           # portable archive, no cross-platform installers on the release page.
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; skipping creation."

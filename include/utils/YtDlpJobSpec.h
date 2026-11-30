@@ -1,6 +1,8 @@
 #ifndef YTDLPJOBSPEC_H
 #define YTDLPJOBSPEC_H
 
+#include <QByteArray>
+#include <QMap>
 #include <QString>
 #include <QVector>
 
@@ -24,6 +26,9 @@ struct YtDlpJobSpec {
     // Download archive for a playlist job: yt-dlp records every item that
     // finished here, so restarting the job skips them and only fetches the rest.
     QString archivePath;
+    // Browser context for authenticated sites, forwarded as yt-dlp's
+    // --add-headers JSON. Runtime-only; never serialized to the database.
+    QMap<QByteArray, QByteArray> extraHeaders;
 };
 
 #endif  // YTDLPJOBSPEC_H

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_appName__",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "__MSG_appDescFirefox__",
   "default_locale": "en",
   "icons": {
@@ -14,10 +14,10 @@
   "permissions": [
     "contextMenus",
     "storage",
-    "tabs",
     "notifications",
     "downloads",
-    "nativeMessaging"
+    "nativeMessaging",
+    "cookies"
   ],
   "host_permissions": [
     "<all_urls>",
@@ -41,13 +41,13 @@
   "content_scripts": [
     {
       "matches": [
-        "http://*/*",
-        "https://*/*"
+        "<all_urls>"
       ],
       "js": [
         "copper-capture.js"
       ],
-      "run_at": "document_start"
+      "run_at": "document_start",
+      "all_frames": true
     },
     {
       "matches": [
@@ -57,7 +57,8 @@
       "js": [
         "copper-bar.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": false
     }
   ],
   "browser_specific_settings": {

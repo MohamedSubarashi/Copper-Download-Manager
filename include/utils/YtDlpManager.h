@@ -2,6 +2,7 @@
 #define YTDLPMANAGER_H
 
 #include <QObject>
+#include <QByteArray>
 #include <QString>
 #include <QMap>
 #include <QProcess>
@@ -41,7 +42,9 @@ public:
     QString getYtDlpPath();
 
     // Single-video download. outputPath may be a literal file path or a template.
-    void startDownload(const QString& url, const QString& outputPath, int downloadId, const QString& format = "mp4");
+    void startDownload(const QString& url, const QString& outputPath, int downloadId,
+                       const QString& format = "mp4",
+                       const QMap<QByteArray, QByteArray>& extraHeaders = {});
 
     // Whole-playlist download driven by ONE yt-dlp process. Per-video progress is
     // reported through videoProgress()/videoPath() so the table can still show one
@@ -55,7 +58,8 @@ public:
     void startPlaylistJob(int jobId, const QString& playlistUrl, const QString& outputDir,
                           int trackNumberWidth, const QString& format, int fragments = 4,
                           const QVector<int>& selectedItems = QVector<int>(),
-                          bool trackNumbers = true);
+                          bool trackNumbers = true,
+                          const QMap<QByteArray, QByteArray>& extraHeaders = {});
 
     void pauseDownload(int id);
     void resumeDownload(int id);

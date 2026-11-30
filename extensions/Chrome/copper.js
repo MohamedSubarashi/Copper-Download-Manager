@@ -225,6 +225,10 @@ function renderSettings(s) {
   $("set-showBar").checked = s.showBar !== false;
   $("set-contextMenus").checked = s.contextMenus !== false;
   $("set-notifyOnFail").checked = s.notifyOnFail !== false;
+  $("captureEveryLink").checked = s.captureEveryLink === true;
+  $("forwardingHeaders").checked = s.forwardingHeaders !== false;
+  $("blobCapture").checked = s.blobCapture !== false;
+  $("fallbackToBrowserOnFailure").checked = s.fallbackToBrowserOnFailure !== false;
   $("set-defaultFormat").value = s.defaultFormat || "mp4";
 }
 
@@ -234,6 +238,12 @@ $("btn-save").addEventListener("click", async () => {
     showBar: $("set-showBar").checked,
     contextMenus: $("set-contextMenus").checked,
     notifyOnFail: $("set-notifyOnFail").checked,
+    captureEveryLink: $("captureEveryLink").checked,
+    // One checkbox governs cookie and header/Referer forwarding.
+    forwardingHeaders: $("forwardingHeaders").checked,
+    forwardingCookies: $("forwardingHeaders").checked,
+    blobCapture: $("blobCapture").checked,
+    fallbackToBrowserOnFailure: $("fallbackToBrowserOnFailure").checked,
     defaultFormat: $("set-defaultFormat").value,
   };
   await sendMessage({ action: "setSettings", settings: next });

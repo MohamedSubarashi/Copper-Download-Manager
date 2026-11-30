@@ -289,7 +289,8 @@ QString YtDlpManager::getOutputTemplate(const QString& outputPath) const {
     return outDir + "/%(title)s.%(ext)s";
 }
 
-void YtDlpManager::startDownload(const QString& url, const QString& outputPath, int downloadId, const QString& format) {
+void YtDlpManager::startDownload(const QString& url, const QString& outputPath, int downloadId,
+                                 const QString& format, const QMap<QByteArray, QByteArray>& extraHeaders) {
     if (!isInstalled()) {
         emit downloadFailed(downloadId, tr("yt-dlp not installed"));
         return;
@@ -307,12 +308,14 @@ void YtDlpManager::startDownload(const QString& url, const QString& outputPath, 
     spec.outputTemplate = getOutputTemplate(outputPath);
     spec.format = format;
     spec.isPlaylist = false;
+    spec.extraHeaders = extraHeaders;
     launchJob(downloadId, spec);
 }
 
 void YtDlpManager::startPlaylistJob(int jobId, const QString& playlistUrl, const QString& outputDir,
                                     int trackNumberWidth, const QString& format, int fragments,
-                                    const QVector<int>& selectedItems, bool trackNumbers) {
+                                    const QVector<int>& selectedItems, bool trackNumbers,
+                                    const QMap<QByteArray, QByteArray>& extraHeaders) {
     // These two are reported through playlistFinished(), not downloadFailed():
     // DownloadManager ignores downloadFailed for folder rows (a folder reports
     // through playlistFinished), so emitting it here would leave the job sitting
@@ -352,6 +355,7 @@ void YtDlpManager::startPlaylistJob(int jobId, const QString& playlistUrl, const
     }
     std::sort(items.begin(), items.end());
     spec.selectedItems = items;
+    spec.extraHeaders = extraHeaders;
     launchJob(jobId, spec);
 }
 

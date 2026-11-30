@@ -55,7 +55,7 @@ Run the full integration suite against the deployed exe:
 python tests\integration_test.py "installer\release\<version>\CopperDownloadManager.exe"
 ```
 
-Expected result: `117 passed, 0 failed` (as of v1.0.0). The suite covers
+Expected result: `132 passed, 0 failed` (as of v1.0.1). The suite covers
 launch/intake, single-instance, protocol forwarding, chunked/truncated/
 unknown-length downloads, the copper:// flow, .torrent injection, the
 native-messaging host -> named-pipe injection (ping + byte-exact download),
@@ -76,7 +76,11 @@ points at the deployed `copper_native_host.exe`, that on Windows each browser's
 HKCU host key default value points at such a manifest (the browser locates the
 host through the registry there), and that app-side self-registration
 (`POST /api/register`) hands the token to an authorized extension origin while
-refusing a website or missing Origin.
+refusing a website or missing Origin. From v1.0.1 it also verifies rejection of
+CRLF/`Host` injected headers and malformed blob payloads, forwarding of browser
+cookies/Referer/User-Agent/Authorization to the server on every request,
+`bypassFilter` acceptance of a normally excluded image, and byte-exact blob
+uploads that appear as completed download rows.
 
 Unit tests (QtTest) — run before the suite:
 
@@ -85,7 +89,7 @@ Unit tests (QtTest) — run before the suite:
 Get-Content unit_tests.log
 ```
 
-Expected result: `26 passed, 0 failed` (as of v1.0.0). The binary is
+Expected result: `30 passed, 0 failed` (as of v1.0.1). The binary is
 isolated from the real profile (QStandardPaths test mode plus
 `APPDATA`/`LOCALAPPDATA` overrides), so it can run beside the app.
 
@@ -236,6 +240,17 @@ Run through these before publishing.
 ### Browser extension → desktop
 - [ ] Chrome: toolbar popup opens; intercepted links reach the app via the host.
 - [ ] Firefox: same flow works (add-on is signed / identified by gecko.id).
+- [ ] Smart capture works on an unfamiliar site with a direct file link, a
+      media file and an image; ordinary page navigation is left to the browser.
+- [ ] **Capture every link** sends a normally filtered link to Copper; turning
+      it off restores the browser's behavior.
+- [ ] Alt/Ctrl/Shift/Meta-click bypasses Copper and lets the browser handle the
+      link; a refused or unreachable handoff also falls back to the browser.
+- [ ] A logged-in download on a same-site URL succeeds with the browser's
+      cookies, Referer and User-Agent; raw credentials never appear in
+      `copper.log` or the database.
+- [ ] A `blob:`/`data:` link under 25 MB is captured; a larger one falls back to
+      the browser.
 
 ### Language & translations
 - [ ] Settings > General > Language: choose a language and accept the restart
@@ -277,7 +292,7 @@ Run through these before publishing.
 - [ ] MinGW runtime DLLs (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`,
       `libwinpthread-1.dll`) are present and covered by the notices file.
 - [ ] Create the Windows setup exe and confirm the CI packaging smoke check
-      passes. Do not create a portable zip: 1.0.0 ships exactly one exe.
+      passes. Do not create a portable zip: 1.0.1 ships exactly one exe.
 - [ ] `THIRD-PARTY-NOTICES.txt` lists every bundled third-party component with
       license, copyright, and source.
 - [ ] Stage `installer/CopperDownloadManager-<version>-setup.exe` plus the
@@ -287,7 +302,7 @@ Run through these before publishing.
 
 ## 6. Code signing (preparation)
 
-No signing certificate was available for 1.0.0, so the exe is unsigned and
+No signing certificate was available for 1.0.1, so the exe is unsigned and
 Windows SmartScreen may warn on first run. When a certificate exists:
 
 1. Register a sign tool with ISCC, e.g.

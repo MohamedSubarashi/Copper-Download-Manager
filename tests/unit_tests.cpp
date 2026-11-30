@@ -23,6 +23,7 @@
 #include "utils/FileNameSanitizer.h"
 #include "utils/UserAgent.h"
 #include "utils/ApiToken.h"
+#include "utils/InjectedHeaders.h"
 #include "utils/NativeMessaging.h"
 #include "utils/UrlDetector.h"
 #include "utils/YtDlpArgs.h"
@@ -77,6 +78,13 @@ private slots:
     void ytDlpArgs_omitsFfmpegLocationWhenUnavailable();
     void ytDlpArgs_picksContainerForMergeFormats();
     void ytDlpArgs_allFormatsRequireFfmpeg();
+
+    // Browser-injected headers (1.0.1): authenticated downloads must work
+    // without letting a local caller smuggle arbitrary request lines.
+    void injectedHeaders_acceptsBrowserContext();
+    void injectedHeaders_rejectsUnsafeHeaders();
+    void injectedHeaders_overrideAndRedaction();
+    void ytDlpArgs_passesBrowserHeaders();
 
 private:
     QTemporaryDir m_profile;
@@ -434,6 +442,101 @@ void CopperUnitTests::ytDlpArgs_allFormatsRequireFfmpeg() {
     QVERIFY(YtDlpArgs::requiresFfmpeg("mp4"));
     QVERIFY(YtDlpArgs::requiresFfmpeg("mkv"));
     QVERIFY(YtDlpArgs::requiresFfmpeg("best"));
+}
+
+// --- Browser-injected request context (1.0.1) -------------------------------
+
+void CopperUnitTests::injectedHeaders_acceptsBrowserContext() {
+    QJsonObject cookies;
+    cookies.insert(QStringLiteral("session"), QStringLiteral("abc123"));
+    cookies.insert(QStringLiteral("theme"), QStringLiteral("dark"));
+
+    QJsonObject obj;
+    obj.insert(QStringLiteral("userAgent"), QStringLiteral("Mozilla/5.0 CopperTest"));
+    obj.insert(QStringLiteral("referer"), QStringLiteral("https://example.com/files"));
+    obj.insert(QStringLiteral("cookies"), cookies);
+
+    const InjectedHeaders::Result r = InjectedHeaders::fromJson(obj);
+    QVERIFY2(r.ok(), qPrintable(r.error));
+    QCOMPARE(r.headers.value("User-Agent"), QByteArray("Mozilla/5.0 CopperTest"));
+    QCOMPARE(r.headers.value("Referer"), QByteArray("https://example.com/files"));
+    QVERIFY(r.headers.contains("Cookie"));
+    QVERIFY(r.headers.value("Cookie").contains("session=abc123"));
+    QVERIFY(r.headers.value("Cookie").contains("theme=dark"));
+}
+
+void CopperUnitTests::injectedHeaders_rejectsUnsafeHeaders() {
+    {
+        QJsonObject headers;
+        headers.insert(QStringLiteral("X-Evil"), QStringLiteral("ok\r\nHost: attacker.test"));
+        QJsonObject obj;
+        obj.insert(QStringLiteral("headers"), headers);
+        QVERIFY(!InjectedHeaders::fromJson(obj).ok());
+    }
+    {
+        QJsonObject headers;
+        headers.insert(QStringLiteral("Host"), QStringLiteral("attacker.test"));
+        QJsonObject obj;
+        obj.insert(QStringLiteral("headers"), headers);
+        QVERIFY(!InjectedHeaders::fromJson(obj).ok());
+    }
+    {
+        QJsonObject headers;
+        headers.insert(QStringLiteral("Connection"), QStringLiteral("close"));
+        QJsonObject obj;
+        obj.insert(QStringLiteral("headers"), headers);
+        QVERIFY(!InjectedHeaders::fromJson(obj).ok());
+    }
+    {
+        QJsonObject obj;
+        obj.insert(QStringLiteral("cookies"), QJsonArray{QStringLiteral("session=abc")});
+        QVERIFY(!InjectedHeaders::fromJson(obj).ok());
+    }
+    {
+        QJsonObject cookies;
+        cookies.insert(QStringLiteral("session"), QStringLiteral("a\nb"));
+        QJsonObject obj;
+        obj.insert(QStringLiteral("cookies"), cookies);
+        QVERIFY(!InjectedHeaders::fromJson(obj).ok());
+    }
+}
+
+void CopperUnitTests::injectedHeaders_overrideAndRedaction() {
+    QJsonObject explicitHeaders;
+    explicitHeaders.insert(QStringLiteral("user-agent"), QStringLiteral("Override/1.0"));
+    explicitHeaders.insert(QStringLiteral("Authorization"), QStringLiteral("Bearer secret-token"));
+
+    QJsonObject obj;
+    obj.insert(QStringLiteral("userAgent"), QStringLiteral("Ignored/1.0"));
+    obj.insert(QStringLiteral("headers"), explicitHeaders);
+
+    const InjectedHeaders::Result r = InjectedHeaders::fromJson(obj);
+    QVERIFY2(r.ok(), qPrintable(r.error));
+    // Explicit names keep the caller's casing; HTTP matching is case-insensitive.
+    QCOMPARE(r.headers.value("user-agent"), QByteArray("Override/1.0"));
+    QCOMPARE(r.headers.value("Authorization"), QByteArray("Bearer secret-token"));
+
+    const QString summary = InjectedHeaders::redactedSummary(r.headers);
+    QVERIFY(summary.contains(QStringLiteral("user-agent")) ||
+            summary.contains(QStringLiteral("User-Agent")));
+    QVERIFY(summary.contains(QStringLiteral("Authorization")));
+    QVERIFY(!summary.contains(QStringLiteral("secret-token")));
+}
+
+void CopperUnitTests::ytDlpArgs_passesBrowserHeaders() {
+    YtDlpJobSpec spec;
+    spec.url = QStringLiteral("https://member.example/watch?v=abc");
+    spec.outputTemplate = QStringLiteral("%(title)s.%(ext)s");
+    spec.extraHeaders.insert("Cookie", "session=abc123");
+    spec.extraHeaders.insert("Referer", "https://member.example/watch?v=abc");
+
+    const QStringList args = YtDlpArgs::build(spec, QStringLiteral("UA"), QString());
+    const QString json = flagValue(args, QStringLiteral("--add-headers"));
+    QVERIFY(!json.isEmpty());
+    const QJsonObject parsed = QJsonDocument::fromJson(json.toUtf8()).object();
+    QCOMPARE(parsed.value(QStringLiteral("Cookie")).toString(), QStringLiteral("session=abc123"));
+    QCOMPARE(parsed.value(QStringLiteral("Referer")).toString(),
+             QStringLiteral("https://member.example/watch?v=abc"));
 }
 
 // Translations are compiled into the executable by the build, so every

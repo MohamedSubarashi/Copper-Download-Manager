@@ -253,5 +253,29 @@
   },
   "fallbackFullPlaylist": {
     "message": "قائمة التشغيل كاملة"
+  },
+  "captureEveryLinkLabel": {
+    "message": "التقاط كل الروابط"
+  },
+  "captureEveryLinkDesc": {
+    "message": "إرسال كل روابط http(s) إلى Copper دون تصفية."
+  },
+  "forwardingHeadersLabel": {
+    "message": "إرسال ملفات تعريف الارتباط/Referer للمصادقة"
+  },
+  "forwardingHeadersDesc": {
+    "message": "إرسال ملفات تعريف الارتباط في الصفحة وReferer ووكيل المستخدم مع التنزيلات."
+  },
+  "blobCaptureLabel": {
+    "message": "التقاط ملفات blob/data"
+  },
+  "blobCaptureDesc": {
+    "message": "إرسال تنزيلات blob: وdata: داخل الصفحة إلى Copper (حتى 25 ميغابايت)."
+  },
+  "fallbackToBrowserOnFailureLabel": {
+    "message": "الرجوع إلى المتصفح عند الفشل"
+  },
+  "fallbackToBrowserOnFailureDesc": {
+    "message": "السماح للمتصفح بتنزيل ملف رفضه Copper أو تعذّر الوصول إليه."
   }
 }

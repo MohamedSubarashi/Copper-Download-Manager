@@ -253,5 +253,29 @@
   },
   "fallbackFullPlaylist": {
     "message": "Playlist completa"
+  },
+  "captureEveryLinkLabel": {
+    "message": "Capturar todos os links"
+  },
+  "captureEveryLinkDesc": {
+    "message": "Enviar todos os links http(s) ao Copper sem filtragem."
+  },
+  "forwardingHeadersLabel": {
+    "message": "Encaminhar cookies/Referer para autenticação"
+  },
+  "forwardingHeadersDesc": {
+    "message": "Enviar os cookies da página, o Referer e o agente de usuário junto com os downloads."
+  },
+  "blobCaptureLabel": {
+    "message": "Capturar arquivos blob/data"
+  },
+  "blobCaptureDesc": {
+    "message": "Enviar ao Copper os downloads blob: e data: da página (até 25 MB)."
+  },
+  "fallbackToBrowserOnFailureLabel": {
+    "message": "Usar o navegador em caso de falha"
+  },
+  "fallbackToBrowserOnFailureDesc": {
+    "message": "Permitir que o navegador baixe um arquivo recusado pelo Copper ou quando ele estiver inacessível."
   }
 }

@@ -2,6 +2,7 @@
 #define DOWNLOADMANAGER_H
 
 #include <QObject>
+#include <QByteArray>
 #include <QVector>
 #include <QMap>
 #include <QHash>
@@ -24,7 +25,14 @@ public:
     static QStringList includeFileFormats();
     static QStringList excludeFileFormats();
 
-    int addDownload(const QString& url, const QString& path, const QString& type, int chunks = 16, const QString& audioFormat = "mp4");
+    int addDownload(const QString& url, const QString& path, const QString& type, int chunks = 16,
+                    const QString& audioFormat = "mp4",
+                    const QMap<QByteArray, QByteArray>& extraHeaders = {},
+                    bool bypassFilter = false);
+    // Stores an already-downloaded byte payload as a completed row. Used by
+    // blob:/data: browser captures that cannot be re-fetched by the HTTP engine.
+    int addInjectedFileBytes(const QString& url, const QString& filename, const QString& path,
+                             const QByteArray& bytes);
     // Creates the folder row plus one row per selected item and returns the folder
     // (job) id. playlistUrl is the real playlist URL: a yt-dlp playlist is driven
     // by a single process pointed at it, not at the per-item URLs.
@@ -131,6 +139,9 @@ private:
 
     QMap<int, DownloadItem> downloads;
     QMap<int, ChunkedDownloader*> activeChunkedDownloaders;
+    // Per-download browser headers (cookies, Referer, User-Agent). Runtime-only
+    // by design: authentication material must never be written to the database.
+    QHash<int, QMap<QByteArray, QByteArray>> injectedHeaders;
     // Live aria2 signal connections per torrent download (progress/finished/
     // failed). Cleared on re-resume so connections never accumulate across the
     // many times a paused/restarted torrent gets resumed.

@@ -107,6 +107,22 @@ void applyCustomHeaders(QNetworkRequest& request) {
 
 } // namespace
 
+void ChunkedDownloader::setRequestHeaders(const QMap<QByteArray, QByteArray>& headers) {
+    requestHeaders = headers;
+}
+
+// Browser-supplied context is applied last so it overrides the configured
+// default User-Agent and any global custom headers for THIS download only.
+void ChunkedDownloader::prepareRequest(QNetworkRequest& request) const {
+    request.setRawHeader("User-Agent", DatabaseManager::instance().getUserAgent().toUtf8());
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    applyCustomHeaders(request);
+    for (auto it = requestHeaders.constBegin(); it != requestHeaders.constEnd(); ++it) {
+        request.setRawHeader(it.key(), it.value());
+    }
+}
+
 QString ChunkedDownloader::extractFilenameFromContentDisposition(const QByteArray& cdHeader) {
     if (cdHeader.isEmpty()) return {};
     QString cdStr = QString::fromUtf8(cdHeader);
@@ -211,9 +227,7 @@ void ChunkedDownloader::startDownload(const QString& url, const QString& filePat
     QDir().mkpath(QFileInfo(filePath).absolutePath());
 
     QNetworkRequest request{QUrl{url}};
-    request.setRawHeader("User-Agent", DatabaseManager::instance().getUserAgent().toUtf8());
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    applyCustomHeaders(request);
+    prepareRequest(request);
 
     headReply = nam->head(request);
     connect(headReply, &QNetworkReply::finished, this, &ChunkedDownloader::onHeadFinished);
@@ -228,9 +242,7 @@ void ChunkedDownloader::onHeadFinished() {
         headReply = nullptr;
 
         QNetworkRequest request{QUrl{downloadUrl}};
-        request.setRawHeader("User-Agent", DatabaseManager::instance().getUserAgent().toUtf8());
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-        applyCustomHeaders(request);
+        prepareRequest(request);
 
         QNetworkReply* fallbackReply = nam->get(request);
         connect(fallbackReply, &QNetworkReply::finished, this, [this, fallbackReply]() {
@@ -287,9 +299,7 @@ void ChunkedDownloader::onHeadFinished() {
 
     if (totalBytes <= 0 && supportsRange) {
         QNetworkRequest fullRequest{QUrl{downloadUrl}};
-        fullRequest.setRawHeader("User-Agent", DatabaseManager::instance().getUserAgent().toUtf8());
-        fullRequest.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-        applyCustomHeaders(fullRequest);
+        prepareRequest(fullRequest);
 
         QNetworkReply* reply = nam->get(fullRequest);
         connect(reply, &QNetworkReply::finished, this, [this, reply]() {
@@ -478,8 +488,7 @@ void ChunkedDownloader::setupChunks(qint64 totalSize) {
 
 QNetworkRequest ChunkedDownloader::buildChunkRequest(qint64 fromByte, qint64 toByte) const {
     QNetworkRequest request{QUrl{downloadUrl}};
-    request.setRawHeader("User-Agent", DatabaseManager::instance().getUserAgent().toUtf8());
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    prepareRequest(request);
     if (toByte >= 0) {
         request.setRawHeader("Range", "bytes=" + QByteArray::number(fromByte) + "-" + QByteArray::number(toByte));
         // On resume, If-Range makes the server answer 200 OK (full body) when
@@ -494,7 +503,6 @@ QNetworkRequest ChunkedDownloader::buildChunkRequest(qint64 fromByte, qint64 toB
             }
         }
     }
-    applyCustomHeaders(request);
     return request;
 }
 

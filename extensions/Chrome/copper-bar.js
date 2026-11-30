@@ -70,6 +70,18 @@
     return null;
   }
 
+  // Use the capture script's shared detector when available; keep a small
+  // fallback so the bar still works if that script did not load.
+  function isDownloadFileUrl(url) {
+    if (typeof window.__copperIsDownloadUrl === "function") {
+      try {
+        return window.__copperIsDownloadUrl(url, { force: false });
+      } catch (e) {}
+    }
+    const ext = String(url || "").split("#")[0].split("?")[0].split(".").pop().toLowerCase();
+    return ["zip", "rar", "7z", "pdf", "epub", "exe", "msi", "apk", "mp4", "mp3", "torrent"].includes(ext);
+  }
+
   function filenameOf(u) {
     try {
       const path = new URL(u).pathname.split("/").pop().split("#")[0].split("?")[0];
@@ -82,7 +94,7 @@
     if (!url) return;
     const norm = normalizeUrl(url);
     if (!norm || media.has(norm)) return;
-    const shape = mediaShape(norm);
+    const shape = mediaShape(norm) || (isDownloadFileUrl(norm) ? { kind: "file", ext: "file" } : null);
     if (!shape) return;
     media.set(norm, { url: norm, kind: shape.kind, ext: shape.ext, title: filenameOf(norm) });
   }
@@ -359,6 +371,15 @@
       mp4.title = msg("downloadAsMp4");
       mp4.addEventListener("click", () => send(mp4, item.url, item.title, "mp4", msg("sent")));
       actions.appendChild(mp4);
+    }
+
+    if (item.kind === "file") {
+      const original = document.createElement("button");
+      original.className = "cdm-btn";
+      original.textContent = msg("formatOriginal");
+      original.title = msg("downloadWithCopper");
+      original.addEventListener("click", () => send(original, item.url, item.title, "", msg("sent")));
+      actions.appendChild(original);
     }
 
     const mp3 = document.createElement("button");

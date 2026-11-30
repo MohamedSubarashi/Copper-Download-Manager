@@ -3,6 +3,7 @@
 #include "utils/ApiToken.h"
 #include "utils/Logger.h"
 #include "utils/FileNameSanitizer.h"
+#include "utils/InjectedHeaders.h"
 #include "utils/UrlDetector.h"
 #include "utils/Aria2cManager.h"
 #include "utils/FfmpegManager.h"
@@ -17,6 +18,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QPointer>
+#include <QUrl>
 
 namespace {
 // Local API request caps. A misbehaving or hostile local client must not be
@@ -24,6 +26,10 @@ namespace {
 // the request head is bounded (headers), JSON bodies are bounded (413).
 constexpr int kMaxHeaderBytes = 64 * 1024;
 constexpr qint64 kMaxBodyBytes = 1024 * 1024;  // real bodies are a few KB
+// blob:/data: captures are base64-encoded by the extension. Base64 grows by
+// 4/3, so 25 MB of binary needs ~34 MB of JSON plus a little slack.
+constexpr qint64 kMaxBlobBytes = 25 * 1024 * 1024;
+constexpr qint64 kMaxBlobBodyBytes = 35 * 1024 * 1024;
 
 QByteArray reasonPhrase(int statusCode) {
     switch (statusCode) {
@@ -179,12 +185,27 @@ void LocalServer::handleConnection(QTcpSocket* socket) {
             }
         }
 
+        if (lines.isEmpty()) {
+            socket->disconnectFromHost();
+            return;
+        }
+        const QStringList requestLine = lines[0].split(" ");
+        if (requestLine.size() < 2) {
+            socket->disconnectFromHost();
+            return;
+        }
+        const QString method = requestLine[0];
+        const QString path = requestLine[1];
+
         const qint64 bodyAvailable = state.buffer.size() - headerEnd - 4;
+        const qint64 maxBody = path.startsWith(QStringLiteral("/api/blob"))
+                                   ? kMaxBlobBodyBytes
+                                   : kMaxBodyBytes;
 
         // Body cap: refuse BEFORE buffering an oversized payload, then keep
         // reading and dropping what the client already committed to sending so
         // the 413 is actually delivered instead of a connection reset.
-        if (contentLength > kMaxBodyBytes) {
+        if (contentLength > maxBody) {
             state.processed = true;
             state.discardRemaining = contentLength - bodyAvailable;
             if (state.discardRemaining < 0) state.discardRemaining = 0;
@@ -197,20 +218,6 @@ void LocalServer::handleConnection(QTcpSocket* socket) {
         if (bodyAvailable < contentLength) return;  // wait for the rest
 
         state.processed = true;
-
-        if (lines.isEmpty()) {
-            socket->disconnectFromHost();
-            return;
-        }
-
-        const QStringList requestLine = lines[0].split(" ");
-        if (requestLine.size() < 2) {
-            socket->disconnectFromHost();
-            return;
-        }
-
-        const QString method = requestLine[0];
-        const QString path = requestLine[1];
 
         QByteArray body = state.buffer.mid(headerEnd + 4);
         if (contentLength >= 0) body = body.left(contentLength);
@@ -368,19 +375,31 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
         QString filename = obj["filename"].toString();
         QString savePath = obj["path"].toString();
         QString format = obj["format"].toString();
+        const bool bypassFilter = obj.value("bypassFilter").toBool(false);
 
         if (url.isEmpty()) {
             sendJsonResponse(guard, 400, {{"error", "URL is required"}}, allowedOrigin);
             return;
         }
-        if (!url.startsWith("http") && !url.startsWith("ftp") && !url.startsWith("magnet:?")) {
+        const QString scheme = QUrl(url).scheme().toLower();
+        if (scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps" &&
+            !url.startsWith("magnet:?", Qt::CaseInsensitive)) {
             sendJsonResponse(guard, 400, {{"error", "Unsupported URL scheme"}}, allowedOrigin);
+            return;
+        }
+
+        // Per-download browser context. Values are validated here and never
+        // logged: cookies/Authorization may be present.
+        const InjectedHeaders::Result injected = InjectedHeaders::fromJson(obj);
+        if (!injected.ok()) {
+            sendJsonResponse(guard, 400, {{"error", injected.error}}, allowedOrigin);
             return;
         }
 
         int id;
         if (url.startsWith("magnet:?")) {
-            id = DownloadManager::instance().addDownload(url, savePath, "Torrent");
+            id = DownloadManager::instance().addDownload(url, savePath, "Torrent", 16, "mp4",
+                                                          injected.headers, bypassFilter);
         } else {
             QString fullSavePath = savePath;
             if (!filename.isEmpty() && !savePath.isEmpty()) {
@@ -397,9 +416,10 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
             if (wantMp3 || format.startsWith("playlist-", Qt::CaseInsensitive) ||
                 UrlDetector::isYtDlpUrl(url) || UrlDetector::isPlaylistUrl(url)) {
                 id = DownloadManager::instance().addDownload(url, fullSavePath, "YtDlp", 16,
-                    (wantMp3 || wantPlaylistMp3) ? "mp3" : "mp4");
+                    (wantMp3 || wantPlaylistMp3) ? "mp3" : "mp4", injected.headers, bypassFilter);
             } else {
-                id = DownloadManager::instance().addDownload(url, fullSavePath, "HTTP");
+                id = DownloadManager::instance().addDownload(url, fullSavePath, "HTTP", 16, "mp4",
+                                                            injected.headers, bypassFilter);
             }
         }
 
@@ -422,6 +442,48 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
         // disruptive and makes batch captures unusable. The UI refreshes through
         // downloadAdded; the user can opt into a reveal via Settings.
         emit downloadRequested(url, filename, savePath);
+        return;
+    }
+
+    // blob:/data: downloads created in page JavaScript have no URL the desktop
+    // engine can re-fetch. The extension uploads the bytes once (bounded) and
+    // Copper stores them as a completed row, so the file still lands in the
+    // download folder and appears in the manager.
+    if (path == "/api/blob" && method == "POST") {
+        QJsonDocument doc = QJsonDocument::fromJson(body);
+        if (!doc.isObject()) {
+            sendJsonResponse(guard, 400, {{"error", "Invalid JSON"}}, allowedOrigin);
+            return;
+        }
+        const QJsonObject obj = doc.object();
+        if (!obj.value("data").isString()) {
+            sendJsonResponse(guard, 400, {{"error", "data is required"}}, allowedOrigin);
+            return;
+        }
+        const QByteArray encoded = obj.value("data").toString().toUtf8();
+        QByteArray bytes = QByteArray::fromBase64(
+            encoded, QByteArray::Base64Option::AbortOnBase64DecodingErrors);
+        if (encoded.isEmpty() || bytes.isEmpty() || bytes.size() > kMaxBlobBytes) {
+            sendJsonResponse(guard, 400, {{"error", "Invalid or oversized blob payload"}}, allowedOrigin);
+            return;
+        }
+        const QString filename = obj.value("filename").toString();
+        const QString savePath = obj.value("path").toString();
+        const QString sourceUrl = obj.value("url").toString();
+        const int id = DownloadManager::instance().addInjectedFileBytes(
+            sourceUrl.isEmpty() ? QStringLiteral("blob:") : sourceUrl,
+            filename.isEmpty() ? QStringLiteral("download.bin") : filename,
+            savePath, bytes);
+        if (id < 0) {
+            sendJsonResponse(guard, 400, {{"error", "Could not store blob payload"}}, allowedOrigin);
+            return;
+        }
+        QJsonObject response;
+        response["success"] = true;
+        response["id"] = id;
+        response["size"] = bytes.size();
+        response["message"] = "Blob stored successfully";
+        sendJsonResponse(guard, 200, response, allowedOrigin);
         return;
     }
 

@@ -8,6 +8,7 @@ A high-performance, cross-platform download manager written in C++17 with Qt6.
 - **Torrent & Magnet support** — Via aria2c integration
 - **YouTube/video downloads** — Via yt-dlp integration with format selection
 - **Browser extension** — Chrome, Edge, Brave, Vivaldi, Opera, Chromium & Firefox extensions that cancel the browser download immediately and hand it to Copper ([get the extension](#browser-extensions))
+- **All-site capture with browser auth** — Smart detection on every website, with cookies/Referer/User-Agent forwarding for logged-in downloads and opt-in capture of every link
 - **Instant interception** — Link-click capture plus synchronous download cancellation, so Copper wins the race against the browser
 - **Quiet background capture** — Browser downloads stay in the background; the main window only appears when you ask for it
 - **Clipboard monitor** — Optionally add a copied http(s)/ftp/magnet link automatically
@@ -73,7 +74,7 @@ cmake --build C:\Qt\Builds\CopperDownloadManager\rel
 
 The release build is automatically deployed to `installer/release/<version>/` by
 `windeployqt`, and the Inno Setup script packages that tree into a single
-`CopperDownloadManager-<version>-setup.exe`. No portable zip is produced: 1.0.0
+`CopperDownloadManager-<version>-setup.exe`. No portable zip is produced: 1.0.1
 ships exactly one Windows setup exe locally and on GitHub.
 
 ## CI
@@ -167,6 +168,27 @@ That is what lets the extension read the install-scoped local-API token without
 manual setup and stops the "authorize this extension" prompt from reappearing in
 a different Chromium browser. Registration merges with any ID already present,
 so a sideloaded/dev build keeps working alongside the store builds.
+
+### Capture modes and limitations
+
+Smart detection is the default: links are captured when they point at an
+archive, installer, document, video/audio file or image, use a common download
+path/query string, or carry a `download` attribute. The **Capture every link**
+setting in the extension is opt-in; it sends every `http(s)` link to Copper and
+bypasses the app's include/exclude filter. Holding **Alt**, **Ctrl**, **Shift**
+or **Meta** always leaves the click to the browser. If Copper refuses a URL or
+cannot be reached, the browser performs the normal navigation/download.
+
+For authenticated sites the extensions forward the cookies the browser exposes
+for the target URL, plus `Referer`, `User-Agent` and explicit page headers. These
+values are used only for that request: they are never stored in the database and
+raw cookies/tokens are redacted from logs. `blob:` and `data:` downloads up to
+25 MB are uploaded to the app; larger payloads fall back to the browser.
+
+Copper cannot bypass DRM or paywalls, capture POST-only flows, or recover
+JavaScript-generated signed URLs that expire before the download starts. Cookie
+forwarding is same-site-only in practice: browser third-party cookie rules may
+withhold cookies for cross-site URLs.
 
 ## Author
 

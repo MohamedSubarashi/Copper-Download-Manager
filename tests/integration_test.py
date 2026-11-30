@@ -12,6 +12,7 @@ Environment:
     COPPER_EXE : path to the app executable (overrides the positional arg)
 """
 
+import base64
 import json
 import os
 import socket
@@ -144,7 +145,7 @@ def _pick_free_port():
 # Range-aware local file servers to exercise the chunked download engine.
 # ---------------------------------------------------------------------------
 
-def _make_file_server(payload, mode="normal", chunk_bits="", record=None):
+def _make_file_server(payload, mode="normal", chunk_bits="", record=None, context_record=None):
     """mode: 'normal' (full ranges + Content-Length), _
            'truncate' (server closes range connections early to simulate a dropped link),
            'nolength' (no Content-Length, forces the unknown-size path),
@@ -161,6 +162,13 @@ def _make_file_server(payload, mode="normal", chunk_bits="", record=None):
         def _record(self):
             if record is not None:
                 record.append(self.headers.get("X-Copper-Test"))
+            if context_record is not None:
+                context_record.append({
+                    "Cookie": self.headers.get("Cookie"),
+                    "Referer": self.headers.get("Referer"),
+                    "User-Agent": self.headers.get("User-Agent"),
+                    "Authorization": self.headers.get("Authorization"),
+                })
 
         def _do_get(self):
             self._record()
@@ -702,6 +710,26 @@ def main():
         st, j = http_request(port, "POST", "/api/download", {"url": "file:///C:/Windows/notepad.exe"})
         check("POST /api/download file:// scheme -> 400", st == 400, f"status={st}")
 
+        # --- Browser-injected header validation (1.0.1) ---
+        # Auth context is useful, but a local caller must never be able to
+        # inject request lines or hop-by-hop headers into an outbound transfer.
+        st, j = http_request(port, "POST", "/api/download", {
+            "url": "http://127.0.0.1:1/x.bin",
+            "headers": {"X-Evil": "ok\r\nHost: attacker.test"},
+        })
+        check("CRLF in injected header -> 400", st == 400, f"status={st} resp={j}")
+
+        st, j = http_request(port, "POST", "/api/download", {
+            "url": "http://127.0.0.1:1/x.bin",
+            "headers": {"Host": "attacker.test"},
+        })
+        check("hop-by-hop Host header -> 400", st == 400, f"status={st} resp={j}")
+
+        st, j = http_request(port, "POST", "/api/blob", {
+            "url": "blob:https://example.com/1", "filename": "bad.bin", "data": "!!!not-base64!!!"
+        })
+        check("invalid blob payload -> 400", st == 400, f"status={st} resp={j}")
+
         # --- OPTIONS preflight: exempt from the token, advertises the header ---
         st, _ = http_request(port, "OPTIONS", "/api/download", with_token=False,
                              headers={"Origin": well_chrome})
@@ -844,6 +872,86 @@ def main():
             finally:
                 srv.shutdown()
                 set_custom_headers("")
+
+            # 3e) Per-download browser context (1.0.1): cookies, Referer,
+            # User-Agent and explicit Authorization are applied to THIS transfer
+            # only, without touching the global customHeaders setting.
+            auth_seen = []
+            auth_payload = "AUTH-" + ("a" * 8192)
+            srv, sp = _make_file_server(auth_payload, mode="normal", context_record=auth_seen)
+            try:
+                st, add_resp = http_request(port, "POST", "/api/download", {
+                    "url": f"http://127.0.0.1:{sp}/member.bin",
+                    "filename": "member.bin",
+                    "path": workdir,
+                    "cookies": {"session": "abc123"},
+                    "referer": "https://member.example/page",
+                    "userAgent": "CopperBrowser/1.0",
+                    "headers": {"Authorization": "Bearer test-token"},
+                })
+                mid = add_resp.get("id") if isinstance(add_resp, dict) else None
+                check("add authenticated download -> 200", st == 200, f"status={st} resp={add_resp}")
+                d = wait_download_status(port, mid, {"Completed", "Failed"})
+                check("authenticated download completes",
+                      d is not None and d.get("status") == "Completed", str(d))
+                check("browser cookies reach every request",
+                      bool(auth_seen) and all((v.get("Cookie") or "").find("session=abc123") >= 0
+                                              for v in auth_seen),
+                      str(auth_seen[:2]))
+                check("browser Referer reaches every request",
+                      bool(auth_seen) and all(v.get("Referer") == "https://member.example/page"
+                                              for v in auth_seen),
+                      str(auth_seen[:2]))
+                check("browser User-Agent reaches every request",
+                      bool(auth_seen) and all(v.get("User-Agent") == "CopperBrowser/1.0"
+                                              for v in auth_seen),
+                      str(auth_seen[:2]))
+                check("explicit Authorization reaches every request",
+                      bool(auth_seen) and all(v.get("Authorization") == "Bearer test-token"
+                                              for v in auth_seen),
+                      str(auth_seen[:2]))
+                with open(os.path.join(workdir, "member.bin"), "rb") as f:
+                    check("authenticated download is byte-exact",
+                          f.read() == auth_payload.encode("utf-8"), "content mismatch")
+            finally:
+                srv.shutdown()
+
+            # 3f) bypassFilter lets an explicit "capture every link" dispatch
+            # override the global image/format filter.
+            srv, sp = _make_file_server("IMAGE", mode="normal")
+            try:
+                st, add_resp = http_request(port, "POST", "/api/download", {
+                    "url": f"http://127.0.0.1:{sp}/photo.jpg",
+                    "filename": "forced.jpg",
+                    "path": workdir,
+                    "bypassFilter": True,
+                })
+                mid = add_resp.get("id") if isinstance(add_resp, dict) else None
+                check("bypassFilter image add -> 200", st == 200, f"status={st} resp={add_resp}")
+                d = wait_download_status(port, mid, {"Completed", "Failed"})
+                check("bypassFilter image completes",
+                      d is not None and d.get("status") == "Completed", str(d))
+            finally:
+                srv.shutdown()
+
+            # 3g) blob:/data: uploads are stored as completed rows (bounded by
+            # the API body cap; the extension lets the browser handle bigger ones).
+            blob_bytes = b"COPPER-BLOB-\x00\x01\x02" + b"z" * 4096
+            st, j = http_request(port, "POST", "/api/blob", {
+                "url": "blob:https://example.com/1234",
+                "filename": "captured.bin",
+                "path": workdir,
+                "data": base64.b64encode(blob_bytes).decode("ascii"),
+            })
+            check("POST /api/blob -> 200", st == 200, f"status={st} resp={j}")
+            blob_path = os.path.join(workdir, "captured.bin")
+            check("blob payload written byte-exact",
+                  os.path.isfile(blob_path) and open(blob_path, "rb").read() == blob_bytes,
+                  f"exists={os.path.isfile(blob_path)}")
+            _, blobs = http_request(port, "GET", "/api/downloads")
+            blob_row = next((d for d in dl_rows(blobs) if d.get("id") == (j or {}).get("id")), None)
+            check("blob appears as a completed download",
+                  blob_row is not None and blob_row.get("status") == "Completed", str(blob_row))
 
             # 4) copper:// protocol injection: the desktop app must parse a
             #    copper://download?url=...&filename=...&path=... link (as built

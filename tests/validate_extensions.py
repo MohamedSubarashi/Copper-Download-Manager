@@ -204,12 +204,15 @@ def validate_dir(label, path, is_firefox):
     perms = manifest.get("permissions") or []
     ok &= check("nativeMessaging" in perms,
                 "nativeMessaging permission declared (token/status via the host)")
-    ok &= check("tabs" in perms, "tabs permission declared (popup 'send current page')")
+    ok &= check("cookies" in perms,
+                "cookies permission declared (authenticated downloads)")
     ok &= check("downloads" in perms,
                 "downloads permission declared (auto-capture normal browser downloads)")
     host_perms = manifest.get("host_permissions") or []
     ok &= check(any("127.0.0.1:24680" in str(h) for h in host_perms),
                 "host_permissions grants the app's local HTTP API")
+    ok &= check("<all_urls>" in host_perms,
+                "host_permissions includes <all_urls> (download everywhere)")
 
     # All referenced JS files exist on disk.
     js_refs = []
@@ -237,6 +240,9 @@ def validate_dir(label, path, is_firefox):
                      and capture_rel in (cs.get("js") or [])]
     ok &= check(bool(start_scripts),
                 "click capture runs at document_start (before browser download)")
+    ok &= check(any(cs.get("matches") == ["<all_urls>"] and cs.get("all_frames") is True
+                    for cs in start_scripts),
+                "click capture matches <all_urls> in all frames")
     if os.path.isfile(os.path.join(path, capture_rel)):
         with open(os.path.join(path, capture_rel), encoding="utf-8") as f:
             cap_src = f.read()
@@ -246,6 +252,12 @@ def validate_dir(label, path, is_firefox):
                     "click capture calls preventDefault before the browser handles the link")
         ok &= check("interceptClick" in cap_src,
                     "click capture hands the URL to the background (interceptClick)")
+        ok &= check("isDownloadUrl" in cap_src,
+                    "click capture shares the broad isDownloadUrl detector")
+        ok &= check("pointerdown" in cap_src or "mousedown" in cap_src,
+                    "click capture has an early pointer/mouse fallback for SPAs")
+        ok &= check("blob" in cap_src and "data:" in cap_src,
+                    "click capture handles blob: and data: payloads")
 
     # The background must fetch the API token from the app through the native
     # messaging host (action "getToken"), then route downloads through the
@@ -277,6 +289,16 @@ def validate_dir(label, path, is_firefox):
                     "toolbar click opens status page (action.onClicked)")
         ok &= check("openStatusTab" in bg_src,
                     "background opens the bundled status/install page")
+        ok &= check("interceptBlob" in bg_src,
+                    "background accepts in-page blob/data uploads (interceptBlob)")
+        ok &= check("cookies.getAll" in bg_src,
+                    "background reads cookies for the target URL (cookies.getAll)")
+        ok &= check("api/blob" in bg_src,
+                    "background uploads blob/data payloads to /api/blob")
+        ok &= check("bypassFilter" in bg_src,
+                    "background forwards bypassFilter for force/capture-every-link mode")
+        ok &= check("!result.notInstalled" not in bg_src,
+                    "browser fallback is not gated by !result.notInstalled")
         ok &= check("downloads.onCreated" in bg_src,
                     "background auto-captures normal browser downloads (downloads.onCreated)")
         # Fast path: cancel must happen synchronously in the listener, before the

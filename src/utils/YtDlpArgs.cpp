@@ -1,5 +1,8 @@
 #include "utils/YtDlpArgs.h"
 
+#include <QJsonDocument>
+#include <QJsonObject>
+
 namespace {
 
 // Progress/print protocol shared with yt-dlp. A custom --progress-template
@@ -30,6 +33,16 @@ QStringList build(const YtDlpJobSpec& spec, const QString& userAgent, const QStr
     // Resume partial .part files instead of restarting the transfer.
     args << "--continue";
     args << "--user-agent" << userAgent;
+    if (!spec.extraHeaders.isEmpty()) {
+        // yt-dlp takes one compact JSON object here. Cookies/Referer from the
+        // browser are what make logged-in and hotlink-protected pages work.
+        QJsonObject headers;
+        for (auto it = spec.extraHeaders.constBegin(); it != spec.extraHeaders.constEnd(); ++it) {
+            headers.insert(QString::fromUtf8(it.key()), QString::fromUtf8(it.value()));
+        }
+        args << "--add-headers"
+             << QString::fromUtf8(QJsonDocument(headers).toJson(QJsonDocument::Compact));
+    }
 #ifdef PLATFORM_WINDOWS
     // Match the app's own filename sanitizing so the file on disk is the file the
     // table (and the resume check on restart) expects.

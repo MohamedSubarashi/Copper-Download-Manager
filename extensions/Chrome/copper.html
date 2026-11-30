@@ -91,6 +91,38 @@
 
       <div class="setting">
         <div class="setting-text">
+          <strong data-i18n="captureEveryLinkLabel">Capture every link</strong>
+          <p data-i18n="captureEveryLinkDesc">Send every http(s) link to Copper without filtering.</p>
+        </div>
+        <input type="checkbox" id="captureEveryLink" class="switch">
+      </div>
+
+      <div class="setting">
+        <div class="setting-text">
+          <strong data-i18n="forwardingHeadersLabel">Forward cookies/Referer for auth</strong>
+          <p data-i18n="forwardingHeadersDesc">Send page cookies, Referer and user agent with downloads.</p>
+        </div>
+        <input type="checkbox" id="forwardingHeaders" class="switch">
+      </div>
+
+      <div class="setting">
+        <div class="setting-text">
+          <strong data-i18n="blobCaptureLabel">Capture blob/data files</strong>
+          <p data-i18n="blobCaptureDesc">Send in-page blob: and data: downloads to Copper (up to 25 MB).</p>
+        </div>
+        <input type="checkbox" id="blobCapture" class="switch">
+      </div>
+
+      <div class="setting">
+        <div class="setting-text">
+          <strong data-i18n="fallbackToBrowserOnFailureLabel">Fallback to browser on failure</strong>
+          <p data-i18n="fallbackToBrowserOnFailureDesc">Let the browser download a file Copper refuses or cannot reach.</p>
+        </div>
+        <input type="checkbox" id="fallbackToBrowserOnFailure" class="switch">
+      </div>
+
+      <div class="setting">
+        <div class="setting-text">
           <strong data-i18n="defaultFormatLabel">Default format</strong>
           <p data-i18n="defaultFormatDesc">Format used when no specific one is chosen.</p>
         </div>

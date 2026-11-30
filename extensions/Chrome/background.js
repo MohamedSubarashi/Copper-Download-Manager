@@ -3,7 +3,8 @@
 // Goal: beat the browser. Cancel downloads synchronously on creation, cache
 // everything aggressively, intercept link clicks in content scripts before the
 // browser handles them, and fail gracefully back to the browser if Copper is
-// unreachable (only when explicitly allowed).
+// unreachable. 1.0.1 forwards page context (cookies, Referer, user agent) for
+// authenticated downloads and accepts blob:/data: uploads from content scripts.
 "use strict";
 
 const STORAGE_KEY = "copperExtensionEnabled";
@@ -12,8 +13,16 @@ const LAST_RESULT_KEY = "copperLastResult";
 const STATUS_PAGE = "copper.html";
 const HTTP_API = "http://127.0.0.1:24680";
 const HTTP_TIMEOUT = 2000;
+const BLOB_TIMEOUT = 60000;
 const REGISTER_TIMEOUT = 60000;
 const LAUNCH_RETRY_MS = 1000;
+const MAX_COOKIES = 40;
+const MAX_COOKIE_VALUE = 512;
+const MAX_COOKIE_BYTES = 8192;
+const MAX_HEADERS = 20;
+const MAX_HEADER_VALUE = 512;
+const MAX_BLOB_BYTES = 25 * 1024 * 1024;
+const MAX_BLOB_BASE64 = Math.ceil(MAX_BLOB_BYTES / 3) * 4 + 1024;
 
 const api = typeof browser !== "undefined" && browser.runtime ? browser : chrome;
 
@@ -30,6 +39,10 @@ const DEFAULT_SETTINGS = {
   showBar: true,
   contextMenus: true,
   notifyOnFail: true,
+  captureEveryLink: false,
+  forwardingCookies: true,
+  forwardingHeaders: true,
+  blobCapture: true,
   dedupeWindowMs: 8000,
   maxBatch: 12,
   defaultFormat: "mp4",
@@ -161,11 +174,11 @@ function refreshApiToken() {
   return ensureApiToken();
 }
 
-function httpApi(path, method, body) {
+function httpApi(path, method, body, timeoutMs) {
   return ensureApiToken().then((token) =>
-    httpApiOnce(path, method, body, token).then((res) => {
+    httpApiOnce(path, method, body, token, timeoutMs).then((res) => {
       if (res.status !== 401) return res;
-      return refreshApiToken().then((t) => httpApiOnce(path, method, body, t));
+      return refreshApiToken().then((t) => httpApiOnce(path, method, body, t, timeoutMs));
     })
   );
 }
@@ -185,18 +198,162 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Dedupe
+async function postWithLaunch(path, body, timeoutMs) {
+  let res = await httpApi(path, "POST", body, timeoutMs);
+  let definitive = res.status >= 400 && res.status <= 499;
+  let retried = false;
+  if (!res.ok && !definitive) {
+    launchCopper();
+    await sleep(LAUNCH_RETRY_MS);
+    res = await httpApi(path, "POST", body, timeoutMs);
+    definitive = res.status >= 400 && res.status <= 499;
+    retried = true;
+  }
+  return { res, definitive, retried };
+}
+
+// Page context / auth forwarding
+function cleanString(value, max) {
+  return typeof value === "string" ? value.slice(0, max || 2048) : "";
+}
+
+function validPageUrl(value) {
+  const s = cleanString(value, 2048);
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+
+function sanitizeHeaders(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  // Hop-by-hop and browser-controlled headers are never forwarded. Cookies
+  // come from the cookie store; Authorization is allowed so token-protected
+  // downloads supplied by a page can still be authenticated.
+  const blocked = new Set(("accept-charset accept-encoding connection content-length " +
+    "content-type cookie cookie2 date dnt expect host keep-alive origin proxy-authenticate " +
+    "proxy-authorization proxy-connection referer set-cookie te trailer transfer-encoding " +
+    "upgrade via x-copper-token").split(/\s+/));
+  let count = 0;
+  for (const key of Object.keys(raw)) {
+    if (count >= MAX_HEADERS) break;
+    const name = String(key);
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(name) || blocked.has(name.toLowerCase())) continue;
+    const value = raw[key];
+    if (typeof value !== "string" && typeof value !== "number") continue;
+    const str = String(value);
+    if (!str || str.length > MAX_HEADER_VALUE) continue;
+    out[name] = str;
+    count += 1;
+  }
+  return out;
+}
+
+// cookies.getAll({url}) only returns cookies the browser lets this extension
+// see for that URL; same-site restrictions are enforced by the browser itself.
+function cookiesForUrl(url) {
+  if (!/^https?:\/\//i.test(String(url || ""))) return Promise.resolve({});
+  return new Promise((resolve) => {
+    const finish = (list) => {
+      void api.runtime.lastError;
+      const out = {};
+      let total = 0;
+      if (Array.isArray(list)) {
+        for (const c of list) {
+          if (Object.keys(out).length >= MAX_COOKIES) break;
+          const name = c && c.name;
+          if (typeof name !== "string" || !name) continue;
+          const value = typeof c.value === "string" ? c.value : "";
+          if (!value || value.length > MAX_COOKIE_VALUE) continue;
+          if (total + name.length + value.length > MAX_COOKIE_BYTES) break;
+          out[name] = value;
+          total += name.length + value.length;
+        }
+      }
+      resolve(out);
+    };
+    try {
+      const pending = api.cookies.getAll({ url }, finish);
+      if (pending && typeof pending.then === "function") pending.then(finish, () => resolve({}));
+    } catch (e) {
+      // Firefox's promise API rejects a callback argument; retry without one.
+      try {
+        api.cookies.getAll({ url }).then(finish, () => resolve({}));
+      } catch (e2) {
+        resolve({});
+      }
+    }
+  });
+}
+
+function makeTask(url, opts = {}) {
+  const o = opts || {};
+  return {
+    url: cleanString(url, 4096),
+    filename: cleanString(o.filename || "", 512),
+    path: cleanString(o.path || "", 1024),
+    format: typeof o.format === "string" ? cleanString(o.format, 64) : settings.defaultFormat,
+    pageUrl: validPageUrl(o.pageUrl),
+    referrer: validPageUrl(o.referrer || o.pageUrl),
+    userAgent: cleanString(o.userAgent, 512),
+    headers: sanitizeHeaders(o.headers),
+    bypassFilter: !!o.bypassFilter
+  };
+}
+
+async function contextFor(payload = {}, tab = null, sender = null) {
+  await loadSettings();
+  const p = payload && typeof payload === "object" ? payload : {};
+  const senderTab = tab || p.tab || (sender && sender.tab) || null;
+  const pageUrl = validPageUrl(p.pageUrl) || validPageUrl(senderTab && senderTab.url) ||
+    validPageUrl(sender && sender.url);
+  return {
+    pageUrl,
+    referrer: validPageUrl(p.referrer) || pageUrl,
+    userAgent: cleanString(p.userAgent, 512),
+    headers: sanitizeHeaders(p.headers),
+    tabId: senderTab && senderTab.id
+  };
+}
+
+function getTab(tabId) {
+  return new Promise((resolve) => {
+    if (tabId == null || !api.tabs) return resolve(null);
+    try {
+      const pending = api.tabs.get(tabId, (tab) => {
+        void api.runtime.lastError;
+        resolve(tab || null);
+      });
+      if (pending && typeof pending.then === "function") pending.then(resolve, () => resolve(null));
+    } catch (e) {
+      try {
+        api.tabs.get(tabId).then(resolve, () => resolve(null));
+      } catch (e2) {
+        resolve(null);
+      }
+    }
+  });
+}
+
+// Dedupe by URL + page context so the same file linked from two pages is kept.
 const recent = new Map();
 const inFlight = new Set();
+const browserFallbacks = new Map();
 let queue = [];
 let queueBusy = false;
 
-function isDup(url) {
-  if (inFlight.has(url)) return true;
-  const t = recent.get(url);
-  if (t && Date.now() - t < settings.dedupeWindowMs) return true;
-  recent.set(url, Date.now());
-  return false;
+function taskKey(task) {
+  return `${task.url}\u0000${task.pageUrl || ""}`;
+}
+
+function isDup(task) {
+  const key = taskKey(task);
+  if (inFlight.has(key)) return { dup: true, record: recent.get(key) };
+  const record = recent.get(key);
+  if (record && Date.now() - record.at < settings.dedupeWindowMs) {
+    return { dup: true, record };
+  }
+  recent.set(key, { at: Date.now(), accepted: null });
+  if (recent.size > 500) recent.delete(recent.keys().next().value);
+  return { dup: false, record: null };
 }
 
 function enqueue(task) {
@@ -209,13 +366,15 @@ async function drainQueue() {
   queueBusy = true;
   while (queue.length > 0) {
     const task = queue.shift();
-    inFlight.add(task.url);
+    const key = task.key || taskKey(task);
+    inFlight.add(key);
     try {
-      const result = await sendToCopper(task.url, task.filename, task.path, task.format);
-      if (task.resolve) task.resolve(result.accepted);
+      const result = await sendToCopper(task);
+      if (recent.has(key)) recent.set(key, { at: Date.now(), accepted: result.accepted });
+      if (task.resolve) task.resolve(result);
       if (task.onResult) task.onResult(result);
     } finally {
-      inFlight.delete(task.url);
+      inFlight.delete(key);
     }
     await sleep(100);
   }
@@ -223,70 +382,114 @@ async function drainQueue() {
 }
 
 // Send
-async function sendToCopper(url, filename = "", path = "", format = settings.defaultFormat) {
+async function sendToCopper(task, filename = "", path = "", format) {
+  await loadSettings();
+  const t = (task && typeof task === "object")
+    ? makeTask(task.url, task)
+    : makeTask(task, { filename, path, format: format || settings.defaultFormat });
+  if (!t.url) return { accepted: false, reason: "invalid" };
   const enabled = await getCurrentEnabledState();
-  if (!enabled) {
-    return { accepted: false, notInstalled: false, reason: "disabled" };
-  }
+  if (!enabled) return { accepted: false, reason: "disabled" };
 
-  let rejectDetail = "";
-  const h = await httpApi("/api/download", "POST", { url, filename, path, format });
-  if (h.ok) {
-    rememberResult(true, "http");
-    return { accepted: true, notInstalled: false, reason: "http" };
-  }
-  const definitiveReject = h.status >= 400 && h.status <= 499;
-  if (definitiveReject && h.json && h.json.error) rejectDetail = h.json.error;
+  const forwardAuth = settings.forwardingCookies !== false && settings.forwardingHeaders !== false;
+  const body = {
+    url: t.url,
+    filename: t.filename,
+    path: t.path,
+    format: t.format,
+    pageUrl: t.pageUrl,
+    referer: t.referrer || t.pageUrl,
+    userAgent: t.userAgent,
+    cookies: forwardAuth ? await cookiesForUrl(t.url) : {},
+    headers: forwardAuth ? t.headers : {},
+    bypassFilter: t.bypassFilter
+  };
 
-  if (!definitiveReject) {
-    launchCopper();
-    await sleep(LAUNCH_RETRY_MS);
-    const h2 = await httpApi("/api/download", "POST", { url, filename, path, format });
-    if (h2.ok) {
-      rememberResult(true, "http-after-launch");
-      return { accepted: true, notInstalled: false, reason: "http-after-launch" };
-    }
-    if (h2.json && h2.json.error) rejectDetail = h2.json.error;
+  const sent = await postWithLaunch("/api/download", body);
+  if (sent.res.ok) {
+    rememberResult(true, sent.retried ? "http-after-launch" : "http");
+    return { accepted: true, reason: sent.retried ? "http-after-launch" : "http" };
   }
-
-  rememberResult(false, definitiveReject ? "rejected" : "unreachable");
+  const detail = sent.res.json && sent.res.json.error ? String(sent.res.json.error) : "";
+  rememberResult(false, sent.definitive ? "rejected" : "unreachable");
   return {
     accepted: false,
-    notInstalled: !definitiveReject,
     reason: "failed",
-    detail: rejectDetail,
+    detail,
+    notInstalled: !sent.definitive
   };
 }
 
-function dispatch(url, filename = "", path = "", format = settings.defaultFormat) {
-  if (!url) return Promise.resolve(false);
-  if (isDup(url)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    enqueue({ url, filename, path, format, resolve });
-  });
+// In-page blob:/data: payloads are uploaded to the app's blob endpoint.
+async function sendBlob(task) {
+  await loadSettings();
+  const url = cleanString(task && task.url, 4096);
+  if (!/^(blob|data):/i.test(url)) return { accepted: false, reason: "invalid" };
+  const data = typeof task.data === "string" ? task.data : "";
+  if (!data || data.length > MAX_BLOB_BASE64) {
+    return { accepted: false, reason: "too-large" };
+  }
+  const enabled = await getCurrentEnabledState();
+  if (!enabled) return { accepted: false, reason: "disabled" };
+  const body = {
+    url,
+    filename: cleanString(task.filename || "", 512),
+    path: "",
+    data,
+    pageUrl: validPageUrl(task.pageUrl),
+    referer: validPageUrl(task.referrer || task.pageUrl),
+    userAgent: cleanString(task.userAgent, 512)
+  };
+  const res = await httpApi("/api/blob", "POST", body, BLOB_TIMEOUT);
+  if (res.ok) {
+    rememberResult(true, "blob");
+    return { accepted: true, reason: "blob" };
+  }
+  if (res.status === 0) launchCopper();
+  const detail = res.json && res.json.error ? String(res.json.error) : "";
+  rememberResult(false, "blob-failed");
+  return { accepted: false, reason: "failed", detail };
 }
 
-function dispatchBatch(urls, filenamePrefix = "", format = settings.defaultFormat) {
-  return new Promise((resolve) => {
-    const unique = [];
-    for (const u of urls) {
-      if (!u || unique.includes(u)) continue;
-      if (isDup(u)) continue;
-      unique.push(u);
-    }
-    const take = unique.slice(0, settings.maxBatch);
-    if (take.length === 0) return resolve({ accepted: true, count: 0 });
-    for (let i = 0; i < take.length; i++) {
-      enqueue({
-        url: take[i],
-        filename: filenamePrefix ? `${filenamePrefix}-${i + 1}` : "",
-        path: "",
-        format,
-      });
-    }
-    rememberResult(true, "batch");
-    resolve({ accepted: true, count: take.length });
-  });
+function dispatchWithResult(task) {
+  const t = makeTask(task && task.url, task || {});
+  if (!t.url) return Promise.resolve({ accepted: false, reason: "invalid" });
+  const check = isDup(t);
+  if (check.dup) {
+    return Promise.resolve(check.record && check.record.accepted === false
+      ? { accepted: false, reason: "previous-failure" }
+      : { accepted: true, reason: "duplicate" });
+  }
+  return new Promise((resolve) => enqueue({ ...t, key: taskKey(t), resolve }));
+}
+
+function dispatch(url, filename = "", path = "", format = "", context = null, bypassFilter = false) {
+  const ctx = context || {};
+  return dispatchWithResult(makeTask(url, {
+    filename,
+    path,
+    format: format || settings.defaultFormat,
+    ...ctx,
+    bypassFilter: bypassFilter || !!ctx.bypassFilter
+  })).then((r) => r.accepted);
+}
+
+function dispatchBatch(urls, filenamePrefix = "", format = settings.defaultFormat, context = null) {
+  const unique = [];
+  for (const u of urls || []) {
+    const task = makeTask(u, {
+      filename: filenamePrefix ? `${filenamePrefix}-${unique.length + 1}` : "",
+      format,
+      ...(context || {})
+    });
+    if (!task.url || unique.some((t) => t.url === task.url)) continue;
+    if (isDup(task).dup) continue;
+    unique.push(task);
+  }
+  const take = unique.slice(0, settings.maxBatch);
+  for (const task of take) enqueue({ ...task, key: taskKey(task) });
+  rememberResult(true, "batch");
+  return Promise.resolve({ accepted: true, count: take.length });
 }
 
 function notifyDispatchFailed(result) {
@@ -354,64 +557,69 @@ function shouldCaptureExtension(ext, cfg) {
   return true;
 }
 
+// A fallback re-download triggers onCreated again; let that one through so the
+// browser keeps the file instead of cancelling it in a loop.
+function redownloadInBrowser(item) {
+  if (!item || !item.url) return;
+  browserFallbacks.set(item.url, Date.now());
+  try {
+    api.downloads.download({ url: item.url, filename: item.filename, saveAs: false });
+  } catch (e) {}
+}
+
+function failedCapture(item, result) {
+  if (settings.fallbackToBrowserOnFailure) redownloadInBrowser(item);
+  if (settings.notifyOnFail) notifyDispatchFailed(result);
+}
+
 // Auto-capture - cancel immediately, synchronously if possible
 api.downloads.onCreated.addListener((item) => {
   if (!item || !item.url) return;
-  if (item.url.startsWith("blob:") || item.url.startsWith("data:")) return;
-  
-  // Cancel first, then decide - this is the key to beating the browser
+  // blob:/data: downloads are uploaded by the content script instead.
+  if (/^(blob|data):/i.test(item.url)) return;
+
+  const fallback = browserFallbacks.get(item.url);
+  if (fallback && Date.now() - fallback < 10000) {
+    browserFallbacks.delete(item.url);
+    return;
+  }
+
+  // Cancel first, then decide - this is the key to beating the browser.
   try {
     api.downloads.cancel(item.id);
   } catch (e) {}
-  
+
   (async () => {
     const enabled = await getCurrentEnabledState();
-    if (!enabled) {
-      // Re-download in browser if Copper disabled and fallback enabled
-      try {
-        if (settings.fallbackToBrowserOnFailure) {
-          api.downloads.download({ url: item.url, filename: item.filename, saveAs: false });
-        }
-      } catch (e) {}
-      return;
-    }
     await loadSettings();
-    if (!settings.autoCapture) {
-      try {
-        if (settings.fallbackToBrowserOnFailure) {
-          api.downloads.download({ url: item.url, filename: item.filename, saveAs: false });
-        }
-      } catch (e) {}
+    if (!enabled || !settings.autoCapture) {
+      if (settings.fallbackToBrowserOnFailure) redownloadInBrowser(item);
       return;
     }
-    
+
     const ext = extOfUrlOrName(item.url, item.filename || "");
     const cfg = await fetchFilterConfig();
     if (!shouldCaptureExtension(ext, cfg)) {
-      // Not captured by Copper filter - let browser handle it
-      try {
-        if (settings.fallbackToBrowserOnFailure) {
-          api.downloads.download({ url: item.url, filename: item.filename, saveAs: false });
-        }
-      } catch (e) {}
+      // Filtered out - let the browser handle it.
+      if (settings.fallbackToBrowserOnFailure) redownloadInBrowser(item);
       return;
     }
-    
-    const downloadName = (item.filename || "").split(/[\\/]/).pop() || "";
-    const result = await sendToCopper(item.url, downloadName, "", "");
+
+    let tab = null;
+    if (item.tabId != null) tab = await getTab(item.tabId);
+    const ctx = await contextFor({ pageUrl: tab && tab.url || "" }, tab);
+    const result = await dispatchWithResult(makeTask(item.url, {
+      ...ctx,
+      filename: (item.filename || "").split(/[\\/]/).pop() || "",
+      path: "",
+      format: ""
+    }));
     if (result.accepted) {
-      // Already cancelled above
       rememberResult(true, "intercepted");
     } else {
-      // Copper unreachable/rejected - optionally let browser download
-      if (settings.fallbackToBrowserOnFailure && !result.notInstalled) {
-        try {
-          api.downloads.download({ url: item.url, filename: item.filename, saveAs: false });
-        } catch (e) {}
-      }
-      if (settings.notifyOnFail) {
-        notifyDispatchFailed(result);
-      }
+      // Copper refused, is disabled or cannot be reached: restore the browser
+      // download regardless of why it failed.
+      failedCapture(item, result);
     }
   })().catch(() => {});
 });
@@ -468,41 +676,42 @@ api.runtime.onInstalled.addListener(() => {
   });
 });
 
-api.contextMenus.onClicked.addListener((info) => {
-  loadSettings().then(() => {
+api.contextMenus.onClicked.addListener((info, tab) => {
+  loadSettings().then(async () => {
+    const ctx = { ...(await contextFor({ pageUrl: info.pageUrl || "" }, tab)), bypassFilter: true };
     const filenameOf = (src) => (src || "").split("/").pop().split("?")[0].split("#")[0] || "download";
 
     if (info.menuItemId === "copper-link" && info.linkUrl) {
-      dispatch(info.linkUrl, filenameOf(info.linkUrl));
+      dispatch(info.linkUrl, filenameOf(info.linkUrl), "", "", ctx);
       return;
     }
     if ((info.menuItemId === "copper-image" || info.menuItemId === "copper-video" ||
          info.menuItemId === "copper-audio") && info.srcUrl) {
-      dispatch(info.srcUrl, filenameOf(info.srcUrl));
+      dispatch(info.srcUrl, filenameOf(info.srcUrl), "", "", ctx);
       return;
     }
     if (info.menuItemId === "copper-selection-video" && info.selectionText) {
       const text = info.selectionText.trim();
       if (/^(https?|ftp):/i.test(text)) {
-        dispatch(text, filenameOf(text), "", "mp4");
+        dispatch(text, filenameOf(text), "", "mp4", ctx);
       }
       return;
     }
     if (info.menuItemId === "copper-selection-mp3" && info.selectionText) {
       const text = info.selectionText.trim();
       if (/^(https?|ftp):/i.test(text)) {
-        dispatch(text, filenameOf(text), "", "mp3");
+        dispatch(text, filenameOf(text), "", "mp3", ctx);
       }
       return;
     }
-    if (info.menuItemId === "copper-magnet" && info.linkUrl && info.linkUrl.startsWith("magnet:?")) {
-      dispatch(info.linkUrl, "");
+    if (info.menuItemId === "copper-magnet" && info.linkUrl && info.linkUrl.startsWith("magnet:")) {
+      dispatch(info.linkUrl, "", "", "", ctx);
       return;
     }
     if (info.menuItemId === "copper-page-media") {
       collectPageMedia(info.tabId ? { tabId: info.tabId } : {}).then((list) => {
         if (list && list.length > 0) {
-          dispatchBatch(list, "page-media", settings.defaultFormat);
+          dispatchBatch(list, "page-media", settings.defaultFormat, ctx);
         } else {
           notifyDispatchFailed({ detail: msg("detailNoMedia") });
         }
@@ -512,7 +721,7 @@ api.contextMenus.onClicked.addListener((info) => {
     if (info.menuItemId === "copper-playlist-mp4" || info.menuItemId === "copper-playlist-mp3") {
       const url = info.linkUrl || info.pageUrl;
       if (url) {
-        dispatch(url, msg("fallbackFullPlaylist"), "", info.menuItemId === "copper-playlist-mp3" ? "playlist-mp3" : "playlist-mp4");
+        dispatch(url, msg("fallbackFullPlaylist"), "", info.menuItemId === "copper-playlist-mp3" ? "playlist-mp3" : "playlist-mp4", ctx);
       }
       return;
     }
@@ -556,6 +765,23 @@ function rebuildMenus(enabled) {
   }
   const run = () => removeAllMenus();
   menusBuildChain = menusBuildChain.then(run, run);
+}
+
+function isOwnContentSender(sender) {
+  if (!sender || sender.id !== api.runtime.id) return false;
+  return !!(sender.tab || /^(chrome-extension|moz-extension):/i.test(String(sender.url || "")));
+}
+
+function fileNameFromUrl(url) {
+  try {
+    return decodeURIComponent(new URL(url, "https://example.invalid/").pathname.split("/").pop() || "");
+  } catch (e) {
+    return "";
+  }
+}
+
+function interceptFallback(reason) {
+  return { accepted: false, fallback: true, reason };
 }
 
 api.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -602,22 +828,29 @@ api.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request && request.action === "pingCapture") {
+    Promise.all([getCurrentEnabledState(), loadSettings()]).then(([on]) => {
+      sendResponse({
+        enabled: !!on && settings.autoCapture !== false,
+        captureEveryLink: !!settings.captureEveryLink
+      });
+    }).catch(() => sendResponse({ enabled: false, captureEveryLink: false }));
+    return true;
+  }
+
   if (request && request.action === "sendUrl") {
-    dispatch(
-      request.url,
-      request.filename || "",
-      request.path || "",
-      request.format || settings.defaultFormat
-    ).then((done) => {
-      sendResponse({ success: done });
-    });
+    contextFor(request || {}, sender && sender.tab, sender).then((ctx) =>
+      dispatch(request.url, request.filename || "", request.path || "", request.format || settings.defaultFormat,
+        { ...ctx, bypassFilter: true })
+    ).then((done) => sendResponse({ success: done })).catch(() => sendResponse({ success: false }));
     return true;
   }
 
   if (request && request.action === "sendBatch") {
-    dispatchBatch(request.urls || [], request.filenamePrefix || "", request.format || settings.defaultFormat).then((r) => {
-      sendResponse({ success: !!r.accepted, count: r.count });
-    });
+    contextFor(request || {}, sender && sender.tab, sender).then((ctx) =>
+      dispatchBatch(request.urls || [], request.filenamePrefix || "", request.format || settings.defaultFormat,
+        { ...ctx, bypassFilter: true })
+    ).then((r) => sendResponse({ success: !!r.accepted, count: r.count })).catch(() => sendResponse({ success: false, count: 0 }));
     return true;
   }
 
@@ -641,15 +874,73 @@ api.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request && request.action === "interceptClick") {
-    // Content script intercepted a click on a download link - dispatch immediately
-    const url = request.url || "";
-    const filename = request.filename || "";
-    if (url) {
-      dispatch(url, filename, "", request.format || settings.defaultFormat);
-      sendResponse({ ok: true });
+    if (!isOwnContentSender(sender)) {
+      sendResponse(interceptFallback("sender"));
       return true;
     }
-    sendResponse({ ok: false });
+    const url = cleanString(request.url, 4096);
+    const force = !!request.force;
+    const mods = request.modifiers || {};
+    if (mods.alt || mods.ctrl || mods.meta || mods.shift || !/^(https?|ftp|magnet):/i.test(url)) {
+      // Modified clicks and non-download schemes belong to the browser.
+      sendResponse(interceptFallback("click"));
+      return true;
+    }
+    Promise.all([getCurrentEnabledState(), loadSettings()]).then(async ([on]) => {
+      if (!on || (!settings.autoCapture && !force)) {
+        sendResponse(interceptFallback("disabled"));
+        return;
+      }
+      const filename = cleanString(request.filename || fileNameFromUrl(url), 512);
+      const everyLink = force || !!settings.captureEveryLink;
+      if (/^https?:/i.test(url) && !everyLink) {
+        // Smart mode still honours the extension's include/exclude config; the
+        // app applies its own filter unless bypassFilter is set.
+        const cfg = await fetchFilterConfig();
+        if (!shouldCaptureExtension(extOfUrlOrName(url, filename), cfg)) {
+          sendResponse(interceptFallback("filtered"));
+          return;
+        }
+      }
+      const ctx = await contextFor(request, sender.tab, sender);
+      const result = await dispatchWithResult(makeTask(url, {
+        ...ctx,
+        filename,
+        format: request.format || "",
+        bypassFilter: everyLink
+      }));
+      if (result.accepted) {
+        sendResponse({ accepted: true, prevent: true });
+      } else {
+        if (settings.notifyOnFail) notifyDispatchFailed(result);
+        sendResponse(interceptFallback("failed"));
+      }
+    }).catch(() => sendResponse(interceptFallback("error")));
+    return true;
+  }
+
+  if (request && request.action === "interceptBlob") {
+    if (!isOwnContentSender(sender) || !/^(blob|data):/i.test(cleanString(request.url, 4096))) {
+      sendResponse(interceptFallback("blob-url"));
+      return true;
+    }
+    Promise.all([getCurrentEnabledState(), loadSettings()]).then(async ([on]) => {
+      if (!on || !settings.blobCapture) {
+        sendResponse(interceptFallback("blob-disabled"));
+        return;
+      }
+      const ctx = await contextFor(request, sender.tab, sender);
+      const result = await sendBlob({
+        ...makeTask(request.url, { ...ctx, filename: request.filename || "" }),
+        data: request.data
+      });
+      if (result.accepted) {
+        sendResponse({ accepted: true, prevent: true });
+      } else {
+        if (settings.notifyOnFail) notifyDispatchFailed(result);
+        sendResponse(interceptFallback("blob-failed"));
+      }
+    }).catch(() => sendResponse(interceptFallback("error")));
     return true;
   }
 

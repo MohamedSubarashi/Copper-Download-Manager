@@ -2,6 +2,8 @@
 #define CHUNKEDDOWNLOADER_H
 
 #include <QObject>
+#include <QByteArray>
+#include <QMap>
 #include <QString>
 #include <QVector>
 #include <QTimer>
@@ -49,6 +51,9 @@ public:
     qint64 getTotalBytes() const;
     qint64 getSpeed() const;
     void setSpeedLimit(qint64 bytesPerSecond);
+    // One-shot headers supplied by the browser extension (cookies, Referer,
+    // User-Agent). Applied to HEAD, fallback GET and every chunk request.
+    void setRequestHeaders(const QMap<QByteArray, QByteArray>& headers);
 
     // Persists the metadata needed to resume this download after an app
     // restart (url, target path, chunk count, total size, range support).
@@ -84,6 +89,7 @@ private:
     QString chunkFilePath(int index) const;
     QString resumeStatePath() const;
     QNetworkRequest buildChunkRequest(qint64 fromByte, qint64 toByte) const;
+    void prepareRequest(QNetworkRequest& request) const;
     void checkFallbackReply(QNetworkReply* reply);
     QString extractFilenameFromContentDisposition(const QByteArray& header);
     QString extractUrlFromHtml(const QByteArray& html);
@@ -120,6 +126,7 @@ private:
 
     QNetworkAccessManager* nam;
     QVector<ChunkState> chunks;
+    QMap<QByteArray, QByteArray> requestHeaders;
     QTimer* speedTimer;
     QTimer* hangTimer;
     QNetworkReply* headReply;
