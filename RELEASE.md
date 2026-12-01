@@ -55,7 +55,7 @@ Run the full integration suite against the deployed exe:
 python tests\integration_test.py "installer\release\<version>\CopperDownloadManager.exe"
 ```
 
-Expected result: `154 passed, 0 failed` with the browser-capture exclusion checks
+Expected result: `155 passed, 0 failed` with the browser-capture exclusion checks
 enabled. The suite covers
 launch/intake, single-instance, protocol forwarding, chunked/truncated/
 unknown-length downloads, the copper:// flow, .torrent injection, the
@@ -321,7 +321,7 @@ Run through these before publishing.
 - [ ] MinGW runtime DLLs (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`,
       `libwinpthread-1.dll`) are present and covered by the notices file.
 - [ ] Create the Windows setup exe and confirm the CI packaging smoke check
-      passes. Do not create a portable zip: 1.0.1 ships exactly one exe.
+      passes. Do not create a portable zip: 1.0.2 ships exactly one exe.
 - [ ] `THIRD-PARTY-NOTICES.txt` lists every bundled third-party component with
       license, copyright, and source.
 - [ ] Stage `installer/CopperDownloadManager-<version>-setup.exe` plus the
@@ -331,7 +331,7 @@ Run through these before publishing.
 
 ## 6. Code signing (preparation)
 
-No signing certificate was available for 1.0.1, so the exe is unsigned and
+No signing certificate was available for 1.0.2, so the exe is unsigned and
 Windows SmartScreen may warn on first run. When a certificate exists:
 
 1. Register a sign tool with ISCC, e.g.

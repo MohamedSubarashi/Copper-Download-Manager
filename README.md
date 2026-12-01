@@ -74,7 +74,7 @@ cmake --build C:\Qt\Builds\CopperDownloadManager\rel
 
 The release build is automatically deployed to `installer/release/<version>/` by
 `windeployqt`, and the Inno Setup script packages that tree into a single
-`CopperDownloadManager-<version>-setup.exe`. No portable zip is produced: 1.0.1
+`CopperDownloadManager-<version>-setup.exe`. No portable zip is produced: 1.0.2
 ships exactly one Windows setup exe locally and on GitHub.
 
 ## CI
