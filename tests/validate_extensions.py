@@ -177,6 +177,8 @@ def validate_dir(label, path, is_firefox):
                 "status page exists: copper.html")
     ok &= check(os.path.isfile(os.path.join(path, "copper.js")),
                 "status page script exists: copper.js")
+    ok &= check(os.path.isfile(os.path.join(path, "copper.css")),
+                "status page stylesheet exists: copper.css")
 
     # Firefox-specific release requirements.
     if is_firefox:
@@ -297,6 +299,8 @@ def validate_dir(label, path, is_firefox):
                     "background uploads blob/data payloads to /api/blob")
         ok &= check("bypassFilter" in bg_src,
                     "background forwards bypassFilter for force/capture-every-link mode")
+        ok &= check("captureCheck: true" in bg_src,
+                    "background marks browser captures for the app's size/page filters")
         ok &= check("!result.notInstalled" not in bg_src,
                     "browser fallback is not gated by !result.notInstalled")
         ok &= check("downloads.onCreated" in bg_src,
@@ -322,6 +326,22 @@ def validate_dir(label, path, is_firefox):
         ok &= check("runtime.lastError" in bg_src,
                     "context-menu create callbacks read runtime.lastError "
                     "(no unchecked runtime.lastError)")
+
+    # The options page uses the available width: settings share a two-column
+    # grid on wide screens and collapse to one column on narrow ones.
+    page_path = os.path.join(path, "copper.html")
+    css_path = os.path.join(path, "copper.css")
+    if os.path.isfile(page_path) and os.path.isfile(css_path):
+        with open(page_path, encoding="utf-8") as f:
+            page_html = f.read()
+        with open(css_path, encoding="utf-8") as f:
+            page_css = f.read()
+        ok &= check('class="settings-grid"' in page_html,
+                    "options page groups settings in a responsive grid")
+        ok &= check("grid-template-columns: repeat(2" in page_css,
+                    "options CSS uses two columns on wide screens")
+        ok &= check("@media (max-width: 820px)" in page_css,
+                    "options CSS collapses to one column on narrow screens")
 
     # The command-center page (copper.js) runs its own fetches against the local
     # API, so it must carry the token too - otherwise its download list is always

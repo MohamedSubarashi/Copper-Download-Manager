@@ -145,14 +145,17 @@ def _pick_free_port():
 # Range-aware local file servers to exercise the chunked download engine.
 # ---------------------------------------------------------------------------
 
-def _make_file_server(payload, mode="normal", chunk_bits="", record=None, context_record=None):
+def _make_file_server(payload, mode="normal", chunk_bits="", record=None, context_record=None,
+                      content_type="application/octet-stream"):
     """mode: 'normal' (full ranges + Content-Length), _
            'truncate' (server closes range connections early to simulate a dropped link),
            'nolength' (no Content-Length, forces the unknown-size path),
            'slow' (full ranges but trickle data so a download can be interrupted mid-way),
            'notfound' (HEAD and GET answer 404, to exercise failure classification).
        record: optional list; the value of the X-Copper-Test request header is
-           appended for every HEAD/GET served (custom-header end-to-end check)."""
+           appended for every HEAD/GET served (custom-header end-to-end check).
+        content_type: value returned by HEAD and GET; used to exercise the
+            no-web-pages browser capture rule."""
     payload = payload.encode("utf-8") if isinstance(payload, str) else payload
 
     class Handler(BaseHTTPRequestHandler):
@@ -186,7 +189,7 @@ def _make_file_server(payload, mode="normal", chunk_bits="", record=None, contex
                 else:
                     data = payload[:5000]
                 self.send_response(206 if rng else 200)
-                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Accept-Ranges", "bytes")
                 if rng:
                     self.send_header("Content-Range", f"bytes {start}-{start + len(data) - 1}/{len(payload)}")
@@ -209,7 +212,7 @@ def _make_file_server(payload, mode="normal", chunk_bits="", record=None, contex
                 end = min(end, len(payload) - 1)
                 data = payload[start:end + 1]
                 self.send_response(206)
-                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
                 self.send_header("Content-Length", str(len(data)))
@@ -228,7 +231,7 @@ def _make_file_server(payload, mode="normal", chunk_bits="", record=None, contex
 
             data = payload
             self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Type", content_type)
             self.send_header("Accept-Ranges", "bytes")
             if mode != "nolength":
                 self.send_header("Content-Length", str(len(data)))
@@ -243,7 +246,7 @@ def _make_file_server(payload, mode="normal", chunk_bits="", record=None, contex
                 self.end_headers()
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Type", content_type)
             self.send_header("Accept-Ranges", "bytes")
             if mode != "nolength":
                 self.send_header("Content-Length", str(len(payload)))
@@ -621,6 +624,11 @@ def main():
               and "jpg" in j.get("exclude", []), str(j))
         check("download-filters exposes include list (empty default = all formats allowed)",
               isinstance(j, dict) and isinstance(j.get("include"), list), str(j))
+        check("download-filters reports the 5 MB minimum capture size by default",
+              isinstance(j, dict) and j.get("minSizeEnabled") is True
+              and j.get("minSizeMb") == 5, str(j))
+        check("download-filters skips web pages by default",
+              isinstance(j, dict) and j.get("skipWebPages") is True, str(j))
 
         # --- /api/download rejects an excluded image URL (file-format filter) ---
         st, j = http_request(port, "POST", "/api/download",
@@ -873,6 +881,17 @@ def main():
                 srv.shutdown()
                 set_custom_headers("")
 
+            def set_capture_setting(key, value):
+                db_path = os.path.join(diag.get("profile") or "", "copper.db")
+                con = sqlite3.connect(db_path, timeout=10)
+                try:
+                    con.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                        (key, str(value)))
+                    con.commit()
+                finally:
+                    con.close()
+
             # 3e) Per-download browser context (1.0.1): cookies, Referer,
             # User-Agent and explicit Authorization are applied to THIS transfer
             # only, without touching the global customHeaders setting.
@@ -952,6 +971,155 @@ def main():
             blob_row = next((d for d in dl_rows(blobs) if d.get("id") == (j or {}).get("id")), None)
             check("blob appears as a completed download",
                   blob_row is not None and blob_row.get("status") == "Completed", str(blob_row))
+
+            # 3h) Browser capture filters (minimum size + no web pages). The
+            # rules are opt-in per request via captureCheck so manual/explicit
+            # intake keeps its old behavior.
+            try:
+                def rows_with_url(url):
+                    _, body = http_request(port, "GET", "/api/downloads")
+                    return [d for d in dl_rows(body) if d.get("url") == url]
+
+                # Default 5 MB threshold: a small browser capture is refused.
+                srv, sp = _make_file_server("tiny-capture", mode="normal")
+                try:
+                    small_url = f"http://127.0.0.1:{sp}/small.bin"
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": small_url, "filename": "small-capture.bin",
+                        "path": workdir, "captureCheck": True,
+                    })
+                    check("small browser capture -> 400", st == 400, f"status={st} resp={j}")
+                    check("small capture refusal names the size rule",
+                          isinstance(j, dict) and "smaller" in str(j.get("error", "")).lower(), str(j))
+                    check("refused small capture creates no download row",
+                          not rows_with_url(small_url), str(rows_with_url(small_url)))
+
+                    # Force mode still honours the size/page rules: bypassFilter
+                    # only overrides the file-format include/exclude lists.
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": small_url, "filename": "small-forced.bin",
+                        "path": workdir, "captureCheck": True, "bypassFilter": True,
+                    })
+                    check("bypassFilter still respects the size rule", st == 400,
+                          f"status={st} resp={j}")
+
+                    # Explicit intake (no captureCheck) is unchanged.
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": small_url, "filename": "manual-small.bin", "path": workdir,
+                    })
+                    mid = j.get("id") if isinstance(j, dict) else None
+                    check("small explicit intake -> 200", st == 200, f"status={st} resp={j}")
+                    d = wait_download_status(port, mid, {"Completed", "Failed"})
+                    check("small explicit intake completes",
+                          d is not None and d.get("status") == "Completed", str(d))
+                finally:
+                    srv.shutdown()
+
+                # Web pages: both the .html URL and an extensionless text/html
+                # response are left to the browser.
+                srv, sp = _make_file_server("<html>Copper</html>", mode="normal",
+                                            content_type="text/html")
+                try:
+                    page_url = f"http://127.0.0.1:{sp}/article.html"
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": page_url, "filename": "page.html", "path": workdir,
+                        "captureCheck": True,
+                    })
+                    check("HTML page browser capture -> 400", st == 400, f"status={st} resp={j}")
+                    check("web-page refusal explains the rule",
+                          isinstance(j, dict) and "web pages" in str(j.get("error", "")).lower(), str(j))
+
+                    page_url = f"http://127.0.0.1:{sp}/article"
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": page_url, "filename": "page.bin", "path": workdir,
+                        "captureCheck": True,
+                    })
+                    check("extensionless text/html page -> 400", st == 400, f"status={st} resp={j}")
+
+                    set_capture_setting("skipWebPages", "false")
+                    set_capture_setting("captureMinSizeMb", "0")
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": page_url, "filename": "page-allowed.bin", "path": workdir,
+                        "captureCheck": True,
+                    })
+                    mid = j.get("id") if isinstance(j, dict) else None
+                    check("disabling the web-page rule allows capture", st == 200,
+                          f"status={st} resp={j}")
+                    d = wait_download_status(port, mid, {"Completed", "Failed"})
+                    check("disabling the web-page rule registers the download",
+                          d is not None, str(d))
+                    check("HTML body is rejected later by the download engine",
+                          d is not None and "HTML page" in str(d.get("error", "")), str(d))
+                finally:
+                    srv.shutdown()
+                    set_capture_setting("skipWebPages", "true")
+
+                # Unknown Content-Length: capture proceeds ("unknown = capture").
+                srv, sp = _make_file_server("unknown-size", mode="nolength")
+                try:
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": f"http://127.0.0.1:{sp}/unknown.bin",
+                        "filename": "unknown.bin", "path": workdir, "captureCheck": True,
+                    })
+                    mid = j.get("id") if isinstance(j, dict) else None
+                    check("unknown-size browser capture -> 200", st == 200, f"status={st} resp={j}")
+                    d = wait_download_status(port, mid, {"Completed", "Failed"})
+                    check("unknown-size capture completes",
+                          d is not None and d.get("status") == "Completed", str(d))
+                finally:
+                    srv.shutdown()
+
+                # A user-supplied threshold replaces the 5 MB default.
+                set_capture_setting("captureMinSizeMb", "0")
+                srv, sp = _make_file_server("C" * (600 * 1024), mode="normal")
+                try:
+                    url = f"http://127.0.0.1:{sp}/custom.bin"
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": url, "filename": "custom-threshold.bin",
+                        "path": workdir, "captureCheck": True,
+                    })
+                    mid = j.get("id") if isinstance(j, dict) else None
+                    check("zero minimum size allows a small capture", st == 200,
+                          f"status={st} resp={j}")
+                    d = wait_download_status(port, mid, {"Completed", "Failed"})
+                    check("zero-threshold capture completes",
+                          d is not None and d.get("status") == "Completed", str(d))
+
+                    set_capture_setting("captureMinSizeMb", "5")
+                    st, j = http_request(port, "POST", "/api/download", {
+                        "url": url, "filename": "default-threshold.bin",
+                        "path": workdir, "captureCheck": True,
+                    })
+                    check("raising the threshold refuses the same file", st == 400,
+                          f"status={st} resp={j}")
+                finally:
+                    srv.shutdown()
+
+                # Blob/data uploads carry the exact byte count, so the same
+                # threshold applies there without a HEAD request.
+                small_blob = b"SMALL-CAPTURE-BLOB"
+                encoded_blob = base64.b64encode(small_blob).decode("ascii")
+                st, j = http_request(port, "POST", "/api/blob", {
+                    "url": "blob:https://example.com/filtered",
+                    "filename": "filtered-blob.bin", "path": workdir,
+                    "data": encoded_blob, "captureCheck": True,
+                })
+                check("small blob capture -> 400", st == 400, f"status={st} resp={j}")
+                check("small blob refusal names the size rule",
+                      isinstance(j, dict) and "smaller" in str(j.get("error", "")).lower(), str(j))
+
+                set_capture_setting("captureMinSizeMb", "0")
+                st, j = http_request(port, "POST", "/api/blob", {
+                    "url": "blob:https://example.com/allowed",
+                    "filename": "allowed-blob.bin", "path": workdir,
+                    "data": encoded_blob, "captureCheck": True,
+                })
+                check("zero minimum size allows a small blob", st == 200,
+                      f"status={st} resp={j}")
+            finally:
+                set_capture_setting("captureMinSizeEnabled", "true")
+                set_capture_setting("captureMinSizeMb", "5")
+                set_capture_setting("skipWebPages", "true")
 
             # 4) copper:// protocol injection: the desktop app must parse a
             #    copper://download?url=...&filename=...&path=... link (as built
@@ -1504,6 +1672,11 @@ def main():
                 check("resume download shows partial progress", partial_seen,
                       f"mid={res_mid}")
 
+                # Persist non-default capture-filter settings before the hard
+                # kill so the relaunch also proves they survive a restart.
+                set_capture_setting("captureMinSizeMb", "7")
+                set_capture_setting("skipWebPages", "false")
+
                 # Persist the DB/progress sidecar one more time so the resume
                 # state is fresh, then hard-kill the app (not a graceful shutdown).
                 time.sleep(1.5)
@@ -1544,6 +1717,13 @@ def main():
                         check("API token stable across restart",
                               bool(new_token) and new_token == API_TOKEN,
                               f"before={API_TOKEN[:12]} after={new_token[:12]}")
+                        st, filters = http_request(port, "GET", "/api/download-filters")
+                        check("capture filters persist across restart",
+                              st == 200 and isinstance(filters, dict)
+                              and filters.get("minSizeMb") == 7
+                              and filters.get("skipWebPages") is False, str(filters))
+                        set_capture_setting("captureMinSizeMb", "5")
+                        set_capture_setting("skipWebPages", "true")
                         d = wait_download_status(port, res_mid, {"Completed", "Failed"}, timeout=120)
                         final_ok = d is not None and d.get("status") == "Completed"
                         if final_ok and os.path.isfile(res_bin):

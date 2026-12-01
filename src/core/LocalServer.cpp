@@ -4,6 +4,7 @@
 #include "utils/Logger.h"
 #include "utils/FileNameSanitizer.h"
 #include "utils/InjectedHeaders.h"
+#include "utils/CapturePreflight.h"
 #include "utils/UrlDetector.h"
 #include "utils/Aria2cManager.h"
 #include "utils/FfmpegManager.h"
@@ -359,6 +360,9 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
         for (const QString& s : DownloadManager::instance().excludeFileFormats()) exc.append(s);
         json["include"] = inc;
         json["exclude"] = exc;
+        json["minSizeEnabled"] = DownloadManager::instance().captureMinSizeEnabled();
+        json["minSizeMb"] = DownloadManager::instance().captureMinSizeMb();
+        json["skipWebPages"] = DownloadManager::instance().skipWebPagesEnabled();
         sendJsonResponse(guard, 200, json, allowedOrigin);
         return;
     }
@@ -376,6 +380,9 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
         QString savePath = obj["path"].toString();
         QString format = obj["format"].toString();
         const bool bypassFilter = obj.value("bypassFilter").toBool(false);
+        // Set by the browser extensions for captures. Explicit intake paths
+        // (manual Add URL, copper://, command-line) omit it and are unaffected.
+        const bool captureCheck = obj.value("captureCheck").toBool(false);
 
         if (url.isEmpty()) {
             sendJsonResponse(guard, 400, {{"error", "URL is required"}}, allowedOrigin);
@@ -394,6 +401,24 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
         if (!injected.ok()) {
             sendJsonResponse(guard, 400, {{"error", injected.error}}, allowedOrigin);
             return;
+        }
+
+        // Browser captures must honour the desktop-app minimum-size and
+        // no-web-pages rules. Force mode still bypasses only the file-format
+        // include/exclude lists, never these two rules.
+        if (captureCheck) {
+            CapturePreflight::Settings filterSettings;
+            filterSettings.minSizeEnabled = DownloadManager::instance().captureMinSizeEnabled();
+            filterSettings.minSizeBytes = DownloadManager::instance().captureMinSizeBytes();
+            filterSettings.skipWebPages = DownloadManager::instance().skipWebPagesEnabled();
+            if (filterSettings.minSizeEnabled || filterSettings.skipWebPages) {
+                const CapturePreflight::Result preflight = CapturePreflight::evaluate(
+                    url, CapturePreflight::head(url, injected.headers), filterSettings);
+                if (!preflight.allow) {
+                    sendJsonResponse(guard, 400, {{"error", preflight.reason}}, allowedOrigin);
+                    return;
+                }
+            }
         }
 
         int id;
@@ -470,6 +495,12 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
         const QString filename = obj.value("filename").toString();
         const QString savePath = obj.value("path").toString();
         const QString sourceUrl = obj.value("url").toString();
+        const bool captureCheck = obj.value("captureCheck").toBool(false);
+        if (captureCheck && DownloadManager::instance().captureMinSizeEnabled() &&
+            bytes.size() < DownloadManager::instance().captureMinSizeBytes()) {
+            sendJsonResponse(guard, 400, {{"error", "File is smaller than the minimum capture size"}}, allowedOrigin);
+            return;
+        }
         const int id = DownloadManager::instance().addInjectedFileBytes(
             sourceUrl.isEmpty() ? QStringLiteral("blob:") : sourceUrl,
             filename.isEmpty() ? QStringLiteral("download.bin") : filename,

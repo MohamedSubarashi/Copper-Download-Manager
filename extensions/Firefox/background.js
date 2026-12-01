@@ -295,7 +295,8 @@ function makeTask(url, opts = {}) {
     referrer: validPageUrl(o.referrer || o.pageUrl),
     userAgent: cleanString(o.userAgent, 512),
     headers: sanitizeHeaders(o.headers),
-    bypassFilter: !!o.bypassFilter
+    bypassFilter: !!o.bypassFilter,
+    captureCheck: true
   };
 }
 
@@ -402,7 +403,8 @@ async function sendToCopper(task, filename = "", path = "", format) {
     userAgent: t.userAgent,
     cookies: forwardAuth ? await cookiesForUrl(t.url) : {},
     headers: forwardAuth ? t.headers : {},
-    bypassFilter: t.bypassFilter
+    bypassFilter: t.bypassFilter,
+    captureCheck: t.captureCheck
   };
 
   const sent = await postWithLaunch("/api/download", body);
@@ -438,7 +440,8 @@ async function sendBlob(task) {
     data,
     pageUrl: validPageUrl(task.pageUrl),
     referer: validPageUrl(task.referrer || task.pageUrl),
-    userAgent: cleanString(task.userAgent, 512)
+    userAgent: cleanString(task.userAgent, 512),
+    captureCheck: true
   };
   const res = await httpApi("/api/blob", "POST", body, BLOB_TIMEOUT);
   if (res.ok) {

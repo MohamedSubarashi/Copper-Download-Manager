@@ -57,80 +57,82 @@
     <section id="settings-panel" class="panel" hidden>
       <h2 data-i18n="settingsHeading">Settings</h2>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="captureDownloadsLabel">Capture downloads</strong>
-          <p data-i18n="captureDownloadsDesc">Hand the browser's own downloads to Copper automatically.</p>
+      <div class="settings-grid">
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="captureDownloadsLabel">Capture downloads</strong>
+            <p data-i18n="captureDownloadsDesc">Hand the browser's own downloads to Copper automatically.</p>
+          </div>
+          <input type="checkbox" id="set-autoCapture" class="switch">
         </div>
-        <input type="checkbox" id="set-autoCapture" class="switch">
-      </div>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="mediaBarLabel">Media detection bar</strong>
-          <p data-i18n="mediaBarDesc">Show the floating download bar on pages with media.</p>
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="mediaBarLabel">Media detection bar</strong>
+            <p data-i18n="mediaBarDesc">Show the floating download bar on pages with media.</p>
+          </div>
+          <input type="checkbox" id="set-showBar" class="switch">
         </div>
-        <input type="checkbox" id="set-showBar" class="switch">
-      </div>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="contextMenusLabel">Context menus</strong>
-          <p data-i18n="contextMenusDesc">Right-click entries for links, media, selections and playlists.</p>
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="contextMenusLabel">Context menus</strong>
+            <p data-i18n="contextMenusDesc">Right-click entries for links, media, selections and playlists.</p>
+          </div>
+          <input type="checkbox" id="set-contextMenus" class="switch">
         </div>
-        <input type="checkbox" id="set-contextMenus" class="switch">
-      </div>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="notifyOnFailLabel">Notify on failure</strong>
-          <p data-i18n="notifyOnFailDesc">Show a system notification when a download can't be handed off.</p>
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="notifyOnFailLabel">Notify on failure</strong>
+            <p data-i18n="notifyOnFailDesc">Show a system notification when a download can't be handed off.</p>
+          </div>
+          <input type="checkbox" id="set-notifyOnFail" class="switch">
         </div>
-        <input type="checkbox" id="set-notifyOnFail" class="switch">
-      </div>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="captureEveryLinkLabel">Capture every link</strong>
-          <p data-i18n="captureEveryLinkDesc">Send every http(s) link to Copper without filtering.</p>
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="captureEveryLinkLabel">Capture every link</strong>
+            <p data-i18n="captureEveryLinkDesc">Send every http(s) link to Copper without filtering.</p>
+          </div>
+          <input type="checkbox" id="captureEveryLink" class="switch">
         </div>
-        <input type="checkbox" id="captureEveryLink" class="switch">
-      </div>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="forwardingHeadersLabel">Forward cookies/Referer for auth</strong>
-          <p data-i18n="forwardingHeadersDesc">Send page cookies, Referer and user agent with downloads.</p>
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="forwardingHeadersLabel">Forward cookies/Referer for auth</strong>
+            <p data-i18n="forwardingHeadersDesc">Send page cookies, Referer and user agent with downloads.</p>
+          </div>
+          <input type="checkbox" id="forwardingHeaders" class="switch">
         </div>
-        <input type="checkbox" id="forwardingHeaders" class="switch">
-      </div>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="blobCaptureLabel">Capture blob/data files</strong>
-          <p data-i18n="blobCaptureDesc">Send in-page blob: and data: downloads to Copper (up to 25 MB).</p>
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="blobCaptureLabel">Capture blob/data files</strong>
+            <p data-i18n="blobCaptureDesc">Send in-page blob: and data: downloads to Copper (up to 25 MB).</p>
+          </div>
+          <input type="checkbox" id="blobCapture" class="switch">
         </div>
-        <input type="checkbox" id="blobCapture" class="switch">
-      </div>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="fallbackToBrowserOnFailureLabel">Fallback to browser on failure</strong>
-          <p data-i18n="fallbackToBrowserOnFailureDesc">Let the browser download a file Copper refuses or cannot reach.</p>
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="fallbackToBrowserOnFailureLabel">Fallback to browser on failure</strong>
+            <p data-i18n="fallbackToBrowserOnFailureDesc">Let the browser download a file Copper refuses or cannot reach.</p>
+          </div>
+          <input type="checkbox" id="fallbackToBrowserOnFailure" class="switch">
         </div>
-        <input type="checkbox" id="fallbackToBrowserOnFailure" class="switch">
-      </div>
 
-      <div class="setting">
-        <div class="setting-text">
-          <strong data-i18n="defaultFormatLabel">Default format</strong>
-          <p data-i18n="defaultFormatDesc">Format used when no specific one is chosen.</p>
+        <div class="setting">
+          <div class="setting-text">
+            <strong data-i18n="defaultFormatLabel">Default format</strong>
+            <p data-i18n="defaultFormatDesc">Format used when no specific one is chosen.</p>
+          </div>
+          <select id="set-defaultFormat">
+            <option value="mp4" data-i18n="formatMp4">MP4 (video)</option>
+            <option value="mp3" data-i18n="formatMp3">MP3 (audio)</option>
+            <option value="" data-i18n="formatOriginal">Original</option>
+          </select>
         </div>
-        <select id="set-defaultFormat">
-          <option value="mp4" data-i18n="formatMp4">MP4 (video)</option>
-          <option value="mp3" data-i18n="formatMp3">MP3 (audio)</option>
-          <option value="" data-i18n="formatOriginal">Original</option>
-        </select>
       </div>
 
       <div class="actions">

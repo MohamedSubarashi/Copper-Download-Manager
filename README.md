@@ -179,6 +179,16 @@ bypasses the app's include/exclude filter. Holding **Alt**, **Ctrl**, **Shift**
 or **Meta** always leaves the click to the browser. If Copper refuses a URL or
 cannot be reached, the browser performs the normal navigation/download.
 
+Desktop **Settings → Formats → Browser Capture Filters** adds two capture
+exclusions, both enabled by default: skip files smaller than a configurable
+size (**5 MB** initially; enter any MB amount) and never capture web pages
+(normal `text/html`/XHTML links open in the browser instead). They apply to
+browser captures, including blob/data uploads; **Capture every link** does not
+override them. Copper makes a short HEAD check using the same forwarded
+cookies/headers. If HEAD is blocked or omits Content-Length/Content-Type, the
+capture proceeds. Manual Add URL, `copper://`, command-line intake and the API
+without `captureCheck` are unaffected.
+
 For authenticated sites the extensions forward the cookies the browser exposes
 for the target URL, plus `Referer`, `User-Agent` and explicit page headers. These
 values are used only for that request: they are never stored in the database and

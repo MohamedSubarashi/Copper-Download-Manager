@@ -325,6 +325,7 @@ if(COPPER_BUILD_TESTS)
             src/utils/UrlDetector.cpp
             src/utils/Logger.cpp
             src/utils/InjectedHeaders.cpp
+            src/utils/CapturePreflight.cpp
             src/utils/YtDlpArgs.cpp
             # Headers listed so AUTOMOC runs on Q_OBJECT classes (same rule
             # the main target gets from the HEADERS glob).
@@ -334,6 +335,7 @@ if(COPPER_BUILD_TESTS)
             include/utils/UrlDetector.h
             include/utils/Logger.h
             include/utils/InjectedHeaders.h
+            include/utils/CapturePreflight.h
             include/utils/YtDlpArgs.h
             include/utils/YtDlpJobSpec.h
             resources.qrc

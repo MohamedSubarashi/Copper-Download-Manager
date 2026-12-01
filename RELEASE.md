@@ -55,7 +55,8 @@ Run the full integration suite against the deployed exe:
 python tests\integration_test.py "installer\release\<version>\CopperDownloadManager.exe"
 ```
 
-Expected result: `132 passed, 0 failed` (as of v1.0.1). The suite covers
+Expected result: `154 passed, 0 failed` with the browser-capture exclusion checks
+enabled. The suite covers
 launch/intake, single-instance, protocol forwarding, chunked/truncated/
 unknown-length downloads, the copper:// flow, .torrent injection, the
 native-messaging host -> named-pipe injection (ping + byte-exact download),
@@ -80,7 +81,11 @@ refusing a website or missing Origin. From v1.0.1 it also verifies rejection of
 CRLF/`Host` injected headers and malformed blob payloads, forwarding of browser
 cookies/Referer/User-Agent/Authorization to the server on every request,
 `bypassFilter` acceptance of a normally excluded image, and byte-exact blob
-uploads that appear as completed download rows.
+uploads that appear as completed download rows. It also pins the new browser
+capture exclusions: the 5 MB default, the user-editable threshold, the
+web-page refusal (by URL and by `text/html` HEAD response), unknown-size
+capture, `bypassFilter` precedence, blob size checks, and the fact that
+manual/explicit intake without `captureCheck` is unchanged.
 
 Unit tests (QtTest) — run before the suite:
 
@@ -89,7 +94,7 @@ Unit tests (QtTest) — run before the suite:
 Get-Content unit_tests.log
 ```
 
-Expected result: `30 passed, 0 failed` (as of v1.0.1). The binary is
+Expected result: `33 passed, 0 failed`. The binary is
 isolated from the real profile (QStandardPaths test mode plus
 `APPDATA`/`LOCALAPPDATA` overrides), so it can run beside the app.
 
@@ -106,6 +111,11 @@ merges a dev ID with the store ID instead of clobbering it (and rejects a
 malformed ID), that `isExtensionAllowed` recognizes exactly the persisted IDs,
 and (on Windows) that each browser's HKCU host key default value is written and
 points at an existing manifest.
+
+Three cases cover the browser-capture preflight: the pure size/page policy,
+"unknown means capture" with disabled rules and redirects, and a bounded HEAD
+request that confirms forwarded cookies/Authorization reach the server and
+that HTML metadata is read without logging raw values.
 
 One case is opt-in, because the rest of the suite is offline and this one
 downloads real videos from YouTube (about 140 MB):
@@ -185,6 +195,25 @@ Run through these before publishing.
       what lets the extension read the local-API token (without it, injected
       downloads fail with `401 unauthorized`).
 
+
+### Browser capture exclusions
+- [ ] Settings → Formats → Browser Capture Filters shows both options enabled,
+      with `5.0 MB` as the default minimum size.
+- [ ] A plain HTTP file under the configured size is left to the browser, and
+      no download row is created in Copper.
+- [ ] Changing the MB value changes which files are refused after restart.
+- [ ] A normal `text/html` link opens in the browser instead of being captured,
+      even with **Capture every link** enabled.
+- [ ] With HEAD blocked or no Content-Length, the browser capture still reaches
+      Copper (unknown metadata is allowed).
+- [ ] Authenticated links still work: the HEAD check receives the same cookies,
+      Referer, User-Agent and Authorization as the real download.
+
+### Layout
+- [ ] Desktop Settings → Formats shows both filter groups side by side at the
+      default window width; nothing is clipped vertically.
+- [ ] Extension options use two columns on a wide window and collapse to one
+      column when the window is narrow.
 
 ### Core downloads
 - [ ] Add a plain HTTP download; confirm chunked multi-connection progress and

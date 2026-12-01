@@ -2127,6 +2127,26 @@ para links magnet e arquivos .torrent, se desejar.</translation>
         <source>Copper Download Manager has been unregistered.</source>
         <translation>O registro do Copper Download Manager foi cancelado.</translation>
     </message>
+    <message>
+        <source>Browser Capture Filters</source>
+        <translation>Filtros de captura do navegador</translation>
+    </message>
+    <message>
+        <source>Enable minimum-size filter for browser captures</source>
+        <translation>Ativar o filtro de tamanho mínimo para capturas do navegador</translation>
+    </message>
+    <message>
+        <source>Skip files smaller than this size (MB):</source>
+        <translation>Ignorar arquivos menores que este tamanho (MB):</translation>
+    </message>
+    <message>
+        <source>Don't capture web pages; open them in the browser</source>
+        <translation>Não capturar páginas da web; abri-las no navegador</translation>
+    </message>
+    <message>
+        <source>Uses a quick HEAD check. Unknown sizes or page types are captured as usual.</source>
+        <translation>Usa uma verificação HEAD rápida. Tamanhos ou tipos de página desconhecidos são capturados normalmente.</translation>
+    </message>
 </context>
 <context>
     <name>TorrentDetailsDialog</name>

@@ -127,6 +127,25 @@ bool DownloadManager::fileFormatFilterEnabled() {
     return DatabaseManager::instance().getSetting("formatFilterEnabled", "true") == "true";
 }
 
+bool DownloadManager::captureMinSizeEnabled() {
+    return DatabaseManager::instance().getSetting("captureMinSizeEnabled", "true") == "true";
+}
+
+double DownloadManager::captureMinSizeMb() {
+    double mb = DatabaseManager::instance().getSetting("captureMinSizeMb", "5").toDouble();
+    if (mb < 0) mb = 0;
+    if (mb > 1048576) mb = 1048576;  // 1 TB cap; well inside qint64 bytes
+    return mb;
+}
+
+qint64 DownloadManager::captureMinSizeBytes() {
+    return static_cast<qint64>(captureMinSizeMb() * 1024.0 * 1024.0);
+}
+
+bool DownloadManager::skipWebPagesEnabled() {
+    return DatabaseManager::instance().getSetting("skipWebPages", "true") == "true";
+}
+
 bool DownloadManager::isFileFormatAllowed(const QString& url) {
     if (!fileFormatFilterEnabled()) return true;
     QString ext = QFileInfo(QUrl(url).path()).suffix().toLower();

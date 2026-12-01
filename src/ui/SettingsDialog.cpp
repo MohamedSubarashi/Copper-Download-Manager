@@ -23,6 +23,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QSpinBox>
+#include <QDoubleSpinBox>
 #include <QGridLayout>
 #include <QCoreApplication>
 #include <QDir>
@@ -32,7 +33,7 @@
 SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     setWindowTitle(tr("Settings"));
     setWindowIcon(QIcon(":/icons/Settings.png"));
-    resize(650, 550);
+    resize(980, 560);  // Formats tab uses two columns; give it real width.
 
     QVBoxLayout* mainLayout = new QVBoxLayout(this);
     tabWidget = new QTabWidget();
@@ -273,7 +274,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
 
     // Formats Tab (file-format include/exclude filter, applied to every download)
     QWidget* formatsTab = new QWidget();
-    QVBoxLayout* formatsLayout = new QVBoxLayout(formatsTab);
+    QHBoxLayout* formatsLayout = new QHBoxLayout(formatsTab);
 
     QGroupBox* formatFilterGroup = new QGroupBox(tr("File Format Filter"));
     QVBoxLayout* formatFilterLayout = new QVBoxLayout(formatFilterGroup);
@@ -315,8 +316,43 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     formatFilterHint->setStyleSheet("color: gray; font-size: 11px;");
     formatFilterLayout->addWidget(formatFilterHint);
 
+    QGroupBox* captureFilterGroup = new QGroupBox(tr("Browser Capture Filters"));
+    QVBoxLayout* captureFilterLayout = new QVBoxLayout(captureFilterGroup);
+
+    captureMinSizeCheck = new QCheckBox(tr("Enable minimum-size filter for browser captures"));
+    captureMinSizeCheck->setAccessibleName(tr("Enable minimum-size filter for browser captures"));
+    captureMinSizeCheck->setChecked(DatabaseManager::instance().getSetting("captureMinSizeEnabled", "true") == "true");
+    captureFilterLayout->addWidget(captureMinSizeCheck);
+
+    QLabel* minSizeLabel = new QLabel(tr("Skip files smaller than this size (MB):"));
+    minSizeLabel->setWordWrap(true);
+    minSizeLabel->setBuddy(captureMinSizeSpin = new QDoubleSpinBox());
+    captureMinSizeSpin->setRange(0.0, 1048576.0);  // 1 TB cap
+    captureMinSizeSpin->setDecimals(1);
+    captureMinSizeSpin->setSingleStep(0.5);
+    captureMinSizeSpin->setSuffix(" MB");
+    captureMinSizeSpin->setValue(DatabaseManager::instance().getSetting("captureMinSizeMb", "5").toDouble());
+    captureMinSizeSpin->setAccessibleName(tr("Skip files smaller than this size (MB)"));
+    QHBoxLayout* minSizeRow = new QHBoxLayout();
+    minSizeRow->addWidget(minSizeLabel);
+    minSizeRow->addWidget(captureMinSizeSpin);
+    minSizeRow->addStretch();
+    captureFilterLayout->addLayout(minSizeRow);
+
+    skipWebPagesCheck = new QCheckBox(tr("Don't capture web pages; open them in the browser"));
+    skipWebPagesCheck->setAccessibleName(tr("Don't capture web pages; open them in the browser"));
+    skipWebPagesCheck->setChecked(DatabaseManager::instance().getSetting("skipWebPages", "true") == "true");
+    captureFilterLayout->addWidget(skipWebPagesCheck);
+
+    QLabel* captureFilterHint = new QLabel(tr("Uses a quick HEAD check. Unknown sizes or page types are captured as usual."));
+    captureFilterHint->setWordWrap(true);
+    captureFilterHint->setStyleSheet("color: gray; font-size: 11px;");
+    captureFilterLayout->addWidget(captureFilterHint);
+
     formatsLayout->addWidget(formatFilterGroup);
-    formatsLayout->addStretch();
+    formatsLayout->addWidget(captureFilterGroup);
+    formatsLayout->setStretch(0, 3);
+    formatsLayout->setStretch(1, 2);
     tabWidget->addTab(formatsTab, tr("Formats"));
 
     // Tools Tab
@@ -676,6 +712,9 @@ void SettingsDialog::onSave() {
     DatabaseManager::instance().saveSetting("formatFilterEnabled", formatFilterEnabledCheck->isChecked() ? "true" : "false");
     DatabaseManager::instance().saveSetting("formatIncludeExtensions", includeExtensionsEdit->toPlainText());
     DatabaseManager::instance().saveSetting("formatExcludeExtensions", excludeExtensionsEdit->toPlainText());
+    DatabaseManager::instance().saveSetting("captureMinSizeEnabled", captureMinSizeCheck->isChecked() ? "true" : "false");
+    DatabaseManager::instance().saveSetting("captureMinSizeMb", QString::number(captureMinSizeSpin->value(), 'f', 1));
+    DatabaseManager::instance().saveSetting("skipWebPages", skipWebPagesCheck->isChecked() ? "true" : "false");
 
     qint64 speedLimit = (qint64)speedLimitSpin->value() * 1024;
     DownloadManager::instance().setSpeedLimit(speedLimit);

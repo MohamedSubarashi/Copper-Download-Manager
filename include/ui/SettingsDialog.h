@@ -10,6 +10,7 @@ class QComboBox;
 class QPlainTextEdit;
 class QLabel;
 class QSpinBox;
+class QDoubleSpinBox;
 class QCheckBox;
 
 class SettingsDialog : public QDialog {
@@ -40,6 +41,9 @@ private:
     QCheckBox* formatFilterEnabledCheck;
     QPlainTextEdit* includeExtensionsEdit;
     QPlainTextEdit* excludeExtensionsEdit;
+    QCheckBox* captureMinSizeCheck;
+    QDoubleSpinBox* captureMinSizeSpin;
+    QCheckBox* skipWebPagesCheck;
     QLabel* ytdlpVersionLabel;
     QLabel* ffmpegVersionLabel;
     QLabel* aria2cVersionLabel;

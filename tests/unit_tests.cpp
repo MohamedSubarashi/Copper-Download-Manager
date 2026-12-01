@@ -17,6 +17,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QTcpServer>
+#include <QTcpSocket>
 
 #include "copper_version.h"
 #include "utils/DependencyVerifier.h"
@@ -24,6 +26,7 @@
 #include "utils/UserAgent.h"
 #include "utils/ApiToken.h"
 #include "utils/InjectedHeaders.h"
+#include "utils/CapturePreflight.h"
 #include "utils/NativeMessaging.h"
 #include "utils/UrlDetector.h"
 #include "utils/YtDlpArgs.h"
@@ -85,6 +88,11 @@ private slots:
     void injectedHeaders_rejectsUnsafeHeaders();
     void injectedHeaders_overrideAndRedaction();
     void ytDlpArgs_passesBrowserHeaders();
+
+    // Browser-capture filters (small files / web pages).
+    void capturePreflight_evaluatesSizeAndPages();
+    void capturePreflight_allowsUnknownAndDisabled();
+    void capturePreflight_headReadsMetadata();
 
 private:
     QTemporaryDir m_profile;
@@ -537,6 +545,122 @@ void CopperUnitTests::ytDlpArgs_passesBrowserHeaders() {
     QCOMPARE(parsed.value(QStringLiteral("Cookie")).toString(), QStringLiteral("session=abc123"));
     QCOMPARE(parsed.value(QStringLiteral("Referer")).toString(),
              QStringLiteral("https://member.example/watch?v=abc"));
+}
+
+void CopperUnitTests::capturePreflight_evaluatesSizeAndPages() {
+    CapturePreflight::Settings settings;
+    settings.minSizeEnabled = true;
+    settings.minSizeBytes = 5 * 1024 * 1024;
+    settings.skipWebPages = true;
+
+    CapturePreflight::Probe small;
+    small.complete = true;
+    small.status = 200;
+    small.contentType = QStringLiteral("application/octet-stream");
+    small.contentLength = 1024;
+
+    CapturePreflight::Result r = CapturePreflight::evaluate(
+        QStringLiteral("https://example.com/file.bin"), small, settings);
+    QVERIFY(!r.allow);
+    QVERIFY(r.reason.contains(QStringLiteral("smaller")));
+
+    CapturePreflight::Probe large = small;
+    large.contentLength = 6 * 1024 * 1024;
+    r = CapturePreflight::evaluate(QStringLiteral("https://example.com/file.bin"),
+                                   large, settings);
+    QVERIFY(r.allow);
+
+    CapturePreflight::Probe html = small;
+    html.contentType = QStringLiteral("text/html; charset=utf-8");
+    r = CapturePreflight::evaluate(QStringLiteral("https://example.com/download"),
+                                   html, settings);
+    QVERIFY(!r.allow);
+    QVERIFY(r.reason.contains(QStringLiteral("Web pages")));
+
+    // An obvious page URL is refused from the URL alone, even if a server or
+    // a stale probe claims it is binary data.
+    r = CapturePreflight::evaluate(QStringLiteral("https://example.com/article.html"),
+                                   large, settings);
+    QVERIFY(!r.allow);
+}
+
+void CopperUnitTests::capturePreflight_allowsUnknownAndDisabled() {
+    CapturePreflight::Settings settings;
+    settings.minSizeEnabled = true;
+    settings.minSizeBytes = 5 * 1024 * 1024;
+    settings.skipWebPages = true;
+
+    // A failed HEAD, a redirect, or missing metadata is not proof of a small
+    // file or a web page: capture proceeds.
+    CapturePreflight::Probe unknown;
+    QVERIFY(CapturePreflight::evaluate(QStringLiteral("https://example.com/file"),
+                                       unknown, settings).allow);
+
+    CapturePreflight::Probe noMetadata = unknown;
+    noMetadata.complete = true;
+    noMetadata.status = 200;
+    QVERIFY(CapturePreflight::evaluate(QStringLiteral("https://example.com/file"),
+                                       noMetadata, settings).allow);
+
+    CapturePreflight::Probe redirect = noMetadata;
+    redirect.status = 302;
+    redirect.contentLength = 1;
+    QVERIFY(CapturePreflight::evaluate(QStringLiteral("https://example.com/file"),
+                                       redirect, settings).allow);
+
+    CapturePreflight::Settings disabled;
+    CapturePreflight::Probe html;
+    html.complete = true;
+    html.status = 200;
+    html.contentType = QStringLiteral("text/html");
+    html.contentLength = 1;
+    QVERIFY(CapturePreflight::evaluate(QStringLiteral("https://example.com/article.html"),
+                                       html, disabled).allow);
+}
+
+void CopperUnitTests::capturePreflight_headReadsMetadata() {
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+    QByteArray seen;
+    QObject::connect(&server, &QTcpServer::newConnection, [&]() {
+        while (server.hasPendingConnections()) {
+            QTcpSocket* socket = server.nextPendingConnection();
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket]() {
+                seen += socket->readAll();
+                socket->write("HTTP/1.1 200 OK\r\n"
+                              "Content-Type: text/html; charset=utf-8\r\n"
+                              "Content-Length: 10\r\n"
+                              "Connection: close\r\n\r\n");
+                socket->flush();
+                socket->disconnectFromHost();
+            });
+        }
+    });
+
+    const QString url = QStringLiteral("http://127.0.0.1:%1/page")
+                            .arg(server.serverPort());
+    QMap<QByteArray, QByteArray> headers;
+    headers.insert("Cookie", "session=abc123");
+    headers.insert("Authorization", "Bearer test-token");
+
+    const CapturePreflight::Probe probe = CapturePreflight::head(url, headers, 3000);
+    QVERIFY2(probe.complete, qPrintable(QString::number(probe.status)));
+    QCOMPARE(probe.status, 200);
+    QVERIFY(probe.contentType.contains(QStringLiteral("text/html"),
+                                       Qt::CaseInsensitive));
+    QCOMPARE(probe.contentLength, 10);
+    QVERIFY(seen.startsWith("HEAD /page HTTP/1.1"));
+    QVERIFY(seen.contains("Cookie: session=abc123"));
+    QVERIFY(seen.contains("Authorization: Bearer test-token"));
+
+    CapturePreflight::Settings settings;
+    settings.minSizeEnabled = true;
+    settings.minSizeBytes = 100;
+    settings.skipWebPages = true;
+    const CapturePreflight::Result result = CapturePreflight::evaluate(url, probe, settings);
+    QVERIFY(!result.allow);
+    QVERIFY(result.reason.contains(QStringLiteral("Web pages")));
 }
 
 // Translations are compiled into the executable by the build, so every

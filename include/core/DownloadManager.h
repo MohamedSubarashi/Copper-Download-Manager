@@ -25,6 +25,12 @@ public:
     static QStringList includeFileFormats();
     static QStringList excludeFileFormats();
 
+    // Browser-capture filters configurable in Settings -> Formats.
+    static bool captureMinSizeEnabled();
+    static double captureMinSizeMb();
+    static qint64 captureMinSizeBytes();
+    static bool skipWebPagesEnabled();
+
     int addDownload(const QString& url, const QString& path, const QString& type, int chunks = 16,
                     const QString& audioFormat = "mp4",
                     const QMap<QByteArray, QByteArray>& extraHeaders = {},

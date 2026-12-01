@@ -30,7 +30,7 @@ body {
 }
 
 .card {
-  width: 520px;
+  width: 920px;
   max-width: 100%;
   background: var(--card);
   border: 1px solid var(--line);
@@ -113,6 +113,14 @@ select {
 .setting:last-of-type { border-bottom: none; }
 .setting-text strong { display: block; font-size: 14px; }
 .setting-text p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 24px;
+}
+.settings-grid .setting { min-width: 0; }
+.settings-grid .setting-text { min-width: 0; }
 
 .switch {
   position: relative;
@@ -216,6 +224,11 @@ select {
   font-weight: 600;
 }
 .foot button:hover { background: #146c2e; }
+
+@media (max-width: 820px) {
+  .card { width: 520px; }
+  .settings-grid { grid-template-columns: 1fr; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   .dl-bar-inner, .switch, .switch::after { transition: none; }
