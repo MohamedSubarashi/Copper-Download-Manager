@@ -111,7 +111,11 @@ Result fromJson(const QJsonObject& object) {
 
     bool present = false;
     const QString userAgent = jsonString(object, QStringLiteral("userAgent"), present);
-    if (present) {
+    // A present-but-empty convenience field means "not supplied". Older
+    // browser-extension builds sent empty strings on normal downloads; treating
+    // those as invalid broke every capture. Non-empty values are still fully
+    // validated below.
+    if (present && !userAgent.trimmed().isEmpty()) {
         if (!safeHeaderValue(userAgent) || userAgent.toUtf8().size() > 512) {
             out.error = QStringLiteral("Invalid userAgent");
             return out;
@@ -121,7 +125,7 @@ Result fromJson(const QJsonObject& object) {
     }
 
     const QString referer = jsonString(object, QStringLiteral("referer"), present);
-    if (present) {
+    if (present && !referer.trimmed().isEmpty()) {
         if (!safeHeaderValue(referer) || referer.toUtf8().size() > 8192 ||
             (!referer.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) &&
              !referer.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive))) {

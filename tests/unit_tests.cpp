@@ -26,8 +26,9 @@
 #include "utils/UserAgent.h"
 #include "utils/ApiToken.h"
 #include "utils/InjectedHeaders.h"
-#include "utils/CapturePreflight.h"
+#include "utils/DownloadSettings.h"
 #include "utils/NativeMessaging.h"
+#include "utils/RetryPolicy.h"
 #include "utils/UrlDetector.h"
 #include "utils/YtDlpArgs.h"
 
@@ -82,17 +83,15 @@ private slots:
     void ytDlpArgs_picksContainerForMergeFormats();
     void ytDlpArgs_allFormatsRequireFfmpeg();
 
-    // Browser-injected headers (1.0.1): authenticated downloads must work
+    // Browser-injected headers: authenticated downloads must work
     // without letting a local caller smuggle arbitrary request lines.
     void injectedHeaders_acceptsBrowserContext();
     void injectedHeaders_rejectsUnsafeHeaders();
+    void injectedHeaders_ignoresEmptyOptionalContext();
     void injectedHeaders_overrideAndRedaction();
     void ytDlpArgs_passesBrowserHeaders();
-
-    // Browser-capture filters (small files / web pages).
-    void capturePreflight_evaluatesSizeAndPages();
-    void capturePreflight_allowsUnknownAndDisabled();
-    void capturePreflight_headReadsMetadata();
+    void retryPolicy_classifiesAndBacksOff();
+    void downloadSettings_resolvesChunkCount();
 
 private:
     QTemporaryDir m_profile;
@@ -452,7 +451,7 @@ void CopperUnitTests::ytDlpArgs_allFormatsRequireFfmpeg() {
     QVERIFY(YtDlpArgs::requiresFfmpeg("best"));
 }
 
-// --- Browser-injected request context (1.0.1) -------------------------------
+// --- Browser-injected request context ---------------------------------------
 
 void CopperUnitTests::injectedHeaders_acceptsBrowserContext() {
     QJsonObject cookies;
@@ -471,6 +470,30 @@ void CopperUnitTests::injectedHeaders_acceptsBrowserContext() {
     QVERIFY(r.headers.contains("Cookie"));
     QVERIFY(r.headers.value("Cookie").contains("session=abc123"));
     QVERIFY(r.headers.value("Cookie").contains("theme=dark"));
+}
+
+void CopperUnitTests::injectedHeaders_ignoresEmptyOptionalContext() {
+    // Older extension builds sent empty userAgent/referer strings from the
+    // normal downloads.onCreated path. Treat those as "not supplied" so an
+    // updated desktop app can still capture downloads from an already-installed
+    // extension.
+    QJsonObject obj;
+    obj.insert(QStringLiteral("userAgent"), QString());
+    obj.insert(QStringLiteral("referer"), QString());
+
+    const InjectedHeaders::Result r = InjectedHeaders::fromJson(obj);
+    QVERIFY2(r.ok(), qPrintable(r.error));
+    QVERIFY(!r.headers.contains("User-Agent"));
+    QVERIFY(!r.headers.contains("Referer"));
+
+    // Non-empty values are still validated.
+    QJsonObject badUa;
+    badUa.insert(QStringLiteral("userAgent"), QStringLiteral("Bad\r\nHost: attacker.test"));
+    QVERIFY(!InjectedHeaders::fromJson(badUa).ok());
+
+    QJsonObject hugeUa;
+    hugeUa.insert(QStringLiteral("userAgent"), QString(513, QLatin1Char('a')));
+    QVERIFY(!InjectedHeaders::fromJson(hugeUa).ok());
 }
 
 void CopperUnitTests::injectedHeaders_rejectsUnsafeHeaders() {
@@ -547,122 +570,6 @@ void CopperUnitTests::ytDlpArgs_passesBrowserHeaders() {
              QStringLiteral("https://member.example/watch?v=abc"));
 }
 
-void CopperUnitTests::capturePreflight_evaluatesSizeAndPages() {
-    CapturePreflight::Settings settings;
-    settings.minSizeEnabled = true;
-    settings.minSizeBytes = 5 * 1024 * 1024;
-    settings.skipWebPages = true;
-
-    CapturePreflight::Probe small;
-    small.complete = true;
-    small.status = 200;
-    small.contentType = QStringLiteral("application/octet-stream");
-    small.contentLength = 1024;
-
-    CapturePreflight::Result r = CapturePreflight::evaluate(
-        QStringLiteral("https://example.com/file.bin"), small, settings);
-    QVERIFY(!r.allow);
-    QVERIFY(r.reason.contains(QStringLiteral("smaller")));
-
-    CapturePreflight::Probe large = small;
-    large.contentLength = 6 * 1024 * 1024;
-    r = CapturePreflight::evaluate(QStringLiteral("https://example.com/file.bin"),
-                                   large, settings);
-    QVERIFY(r.allow);
-
-    CapturePreflight::Probe html = small;
-    html.contentType = QStringLiteral("text/html; charset=utf-8");
-    r = CapturePreflight::evaluate(QStringLiteral("https://example.com/download"),
-                                   html, settings);
-    QVERIFY(!r.allow);
-    QVERIFY(r.reason.contains(QStringLiteral("Web pages")));
-
-    // An obvious page URL is refused from the URL alone, even if a server or
-    // a stale probe claims it is binary data.
-    r = CapturePreflight::evaluate(QStringLiteral("https://example.com/article.html"),
-                                   large, settings);
-    QVERIFY(!r.allow);
-}
-
-void CopperUnitTests::capturePreflight_allowsUnknownAndDisabled() {
-    CapturePreflight::Settings settings;
-    settings.minSizeEnabled = true;
-    settings.minSizeBytes = 5 * 1024 * 1024;
-    settings.skipWebPages = true;
-
-    // A failed HEAD, a redirect, or missing metadata is not proof of a small
-    // file or a web page: capture proceeds.
-    CapturePreflight::Probe unknown;
-    QVERIFY(CapturePreflight::evaluate(QStringLiteral("https://example.com/file"),
-                                       unknown, settings).allow);
-
-    CapturePreflight::Probe noMetadata = unknown;
-    noMetadata.complete = true;
-    noMetadata.status = 200;
-    QVERIFY(CapturePreflight::evaluate(QStringLiteral("https://example.com/file"),
-                                       noMetadata, settings).allow);
-
-    CapturePreflight::Probe redirect = noMetadata;
-    redirect.status = 302;
-    redirect.contentLength = 1;
-    QVERIFY(CapturePreflight::evaluate(QStringLiteral("https://example.com/file"),
-                                       redirect, settings).allow);
-
-    CapturePreflight::Settings disabled;
-    CapturePreflight::Probe html;
-    html.complete = true;
-    html.status = 200;
-    html.contentType = QStringLiteral("text/html");
-    html.contentLength = 1;
-    QVERIFY(CapturePreflight::evaluate(QStringLiteral("https://example.com/article.html"),
-                                       html, disabled).allow);
-}
-
-void CopperUnitTests::capturePreflight_headReadsMetadata() {
-    QTcpServer server;
-    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
-
-    QByteArray seen;
-    QObject::connect(&server, &QTcpServer::newConnection, [&]() {
-        while (server.hasPendingConnections()) {
-            QTcpSocket* socket = server.nextPendingConnection();
-            QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket]() {
-                seen += socket->readAll();
-                socket->write("HTTP/1.1 200 OK\r\n"
-                              "Content-Type: text/html; charset=utf-8\r\n"
-                              "Content-Length: 10\r\n"
-                              "Connection: close\r\n\r\n");
-                socket->flush();
-                socket->disconnectFromHost();
-            });
-        }
-    });
-
-    const QString url = QStringLiteral("http://127.0.0.1:%1/page")
-                            .arg(server.serverPort());
-    QMap<QByteArray, QByteArray> headers;
-    headers.insert("Cookie", "session=abc123");
-    headers.insert("Authorization", "Bearer test-token");
-
-    const CapturePreflight::Probe probe = CapturePreflight::head(url, headers, 3000);
-    QVERIFY2(probe.complete, qPrintable(QString::number(probe.status)));
-    QCOMPARE(probe.status, 200);
-    QVERIFY(probe.contentType.contains(QStringLiteral("text/html"),
-                                       Qt::CaseInsensitive));
-    QCOMPARE(probe.contentLength, 10);
-    QVERIFY(seen.startsWith("HEAD /page HTTP/1.1"));
-    QVERIFY(seen.contains("Cookie: session=abc123"));
-    QVERIFY(seen.contains("Authorization: Bearer test-token"));
-
-    CapturePreflight::Settings settings;
-    settings.minSizeEnabled = true;
-    settings.minSizeBytes = 100;
-    settings.skipWebPages = true;
-    const CapturePreflight::Result result = CapturePreflight::evaluate(url, probe, settings);
-    QVERIFY(!result.allow);
-    QVERIFY(result.reason.contains(QStringLiteral("Web pages")));
-}
-
 // Translations are compiled into the executable by the build, so every
 // packaging format ships them without a separate deploy step. This pins the
 // resource path (a typo here would silently fall back to English) and proves
@@ -693,6 +600,62 @@ void CopperUnitTests::translations_areEmbeddedAndLocalized() {
     const QString localized = fr.translate("MainWindow", "Status: %1");
     QVERIFY2(localized.contains("%1"), qPrintable(localized));
     QVERIFY2(localized != QLatin1String("Status: %1"), qPrintable(localized));
+}
+
+// The HTTP engine's retry decisions are pure and pinned here: a regression in
+// the status classification, Retry-After parsing, or backoff ceiling would
+// otherwise only show up as a failed real-world download.
+void CopperUnitTests::retryPolicy_classifiesAndBacksOff() {
+    for (int status : {408, 425, 429, 500, 502, 503, 504}) {
+        QVERIFY2(RetryPolicy::isRetryableHttpStatus(status), qPrintable(QString::number(status)));
+    }
+    for (int status : {200, 206, 400, 401, 403, 404, 410, 416}) {
+        QVERIFY2(!RetryPolicy::isRetryableHttpStatus(status), qPrintable(QString::number(status)));
+    }
+
+    // Delta-seconds form, bounded to two minutes.
+    QCOMPARE(RetryPolicy::parseRetryAfterMs("7", QDateTime::currentDateTimeUtc()), qint64(7000));
+    QCOMPARE(RetryPolicy::parseRetryAfterMs("999999", QDateTime::currentDateTimeUtc()),
+             qint64(120000));
+    QCOMPARE(RetryPolicy::parseRetryAfterMs("not-a-date", QDateTime::currentDateTimeUtc()),
+             qint64(-1));
+    QCOMPARE(RetryPolicy::parseRetryAfterMs("", QDateTime::currentDateTimeUtc()), qint64(-1));
+
+    // HTTP-date form, relative to a fixed "now".
+    const QDateTime now = QDateTime::fromString(QStringLiteral("2015-10-21T07:28:00Z"), Qt::ISODate);
+    QVERIFY(now.isValid());
+    const QDateTime later = now.addSecs(30);
+    const QByteArray httpDate = later.toUTC().toString(Qt::RFC2822Date).toLatin1();
+    QCOMPARE(RetryPolicy::parseRetryAfterMs(httpDate, now.toUTC()), qint64(30000));
+    // A literal GMT suffix (the IMF-fixdate HTTP header spelling) also parses.
+    const QByteArray imfDate("Wed, 21 Oct 2015 07:28:30 GMT");
+    QCOMPARE(RetryPolicy::parseRetryAfterMs(imfDate, now.toUTC()), qint64(30000));
+
+    // Exponential backoff starts at 2s and never exceeds the 60s cap + stagger.
+    QCOMPARE(RetryPolicy::backoffDelayMs(1, 0), qint64(2000));
+    QCOMPARE(RetryPolicy::backoffDelayMs(2, 0), qint64(4000));
+    QCOMPARE(RetryPolicy::backoffDelayMs(6, 0), qint64(60000));
+    QVERIFY(RetryPolicy::backoffDelayMs(9, 7) <= qint64(60000 + 7 * 250));
+    QVERIFY(RetryPolicy::backoffDelayMs(1, 3) > RetryPolicy::backoffDelayMs(1, 0));
+}
+
+// The "Default download chunks" setting must reach new HTTP downloads instead
+// of the historical hardcoded 16, while non-HTTP engines keep their default.
+void CopperUnitTests::downloadSettings_resolvesChunkCount() {
+    // HTTP default (0) adopts the configured setting...
+    QCOMPARE(DownloadSettings::resolveChunks("HTTP", 0, 32), 32);
+    QCOMPARE(DownloadSettings::resolveChunks("HTTPS", 0, 7), 7);
+    QCOMPARE(DownloadSettings::resolveChunks("FTP", 0, 1), 1);
+    // ...but an explicit positive request still wins.
+    QCOMPARE(DownloadSettings::resolveChunks("HTTP", 8, 32), 8);
+    // Bad settings are bounded rather than trusted.
+    QCOMPARE(DownloadSettings::resolveChunks("HTTP", 0, 0), 1);
+    QCOMPARE(DownloadSettings::resolveChunks("HTTP", 0, 999), 128);
+    QCOMPARE(DownloadSettings::resolveChunks("HTTP", 999, 16), 128);
+    // Non-HTTP engines keep 16 unless they ask for something else.
+    QCOMPARE(DownloadSettings::resolveChunks("YtDlp", 0, 32), 16);
+    QCOMPARE(DownloadSettings::resolveChunks("Torrent", 0, 32), 16);
+    QCOMPARE(DownloadSettings::resolveChunks("YtDlp", 4, 32), 4);
 }
 
 QTEST_MAIN(CopperUnitTests)

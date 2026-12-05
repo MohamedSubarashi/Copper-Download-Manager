@@ -29,11 +29,16 @@ import sys
 # Previous released versions that must no longer appear anywhere in tracked
 # source/docs. Append to this list when cutting a release (0.4.3's list carries
 # 0.3.1 from 0.4.0 until a later release drops it).
-PREVIOUS_RELEASES = ("0.3.1", "0.4.2", "0.5.0")
+PREVIOUS_RELEASES = ("0.3.1", "0.4.2", "0.5.0", "1.0.0", "1.0.1", "1.0.2", "1.1.0")
 
 # Historical documents that legitimately name old versions and old UA strings
 # when describing the release history (source and machine files must not).
 HISTORY_DOCS = ("OPENCODE_TODO.md",
+                "RELEASE-NOTES-1.0.0.md",
+                "RELEASE-NOTES-1.0.1.md",
+                "RELEASE-NOTES-1.0.2.md",
+                "RELEASE-NOTES-1.1.0.md",
+                "RELEASE-NOTES-1.2.0.md",
                 "IMPLEMENTATION_REPORT_0.4.0.md",
                 "IMPLEMENTATION_REPORT_0.4.1.md",
                 "IMPLEMENTATION_REPORT_0.4.2.md",

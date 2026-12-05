@@ -26,16 +26,15 @@ body {
   justify-content: center;
   align-items: flex-start;
   min-height: 100vh;
-  padding: 24px 12px;
+  padding: clamp(12px, 2.5vw, 24px) clamp(8px, 2vw, 12px);
 }
 
 .card {
-  width: 920px;
-  max-width: 100%;
+  width: min(920px, 100%);
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 12px;
-  padding: 22px 24px;
+  padding: clamp(14px, 2.4vw, 22px) clamp(12px, 2.6vw, 24px);
   box-shadow: 0 12px 32px rgba(0, 0, 0, .4);
 }
 
@@ -116,7 +115,7 @@ select {
 
 .settings-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   column-gap: 24px;
 }
 .settings-grid .setting { min-width: 0; }
@@ -225,9 +224,10 @@ select {
 }
 .foot button:hover { background: #146c2e; }
 
-@media (max-width: 820px) {
-  .card { width: 520px; }
-  .settings-grid { grid-template-columns: 1fr; }
+@media (max-width: 640px) {
+  .brand h1 { font-size: 18px; }
+  .setting { align-items: flex-start; gap: 10px; }
+  .setting .switch { margin-top: 2px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

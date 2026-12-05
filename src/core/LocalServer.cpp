@@ -4,7 +4,6 @@
 #include "utils/Logger.h"
 #include "utils/FileNameSanitizer.h"
 #include "utils/InjectedHeaders.h"
-#include "utils/CapturePreflight.h"
 #include "utils/UrlDetector.h"
 #include "utils/Aria2cManager.h"
 #include "utils/FfmpegManager.h"
@@ -360,9 +359,6 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
         for (const QString& s : DownloadManager::instance().excludeFileFormats()) exc.append(s);
         json["include"] = inc;
         json["exclude"] = exc;
-        json["minSizeEnabled"] = DownloadManager::instance().captureMinSizeEnabled();
-        json["minSizeMb"] = DownloadManager::instance().captureMinSizeMb();
-        json["skipWebPages"] = DownloadManager::instance().skipWebPagesEnabled();
         sendJsonResponse(guard, 200, json, allowedOrigin);
         return;
     }
@@ -403,22 +399,15 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
             return;
         }
 
-        // Browser captures must honour the desktop-app minimum-size and
-        // no-web-pages rules. Force mode still bypasses only the file-format
-        // include/exclude lists, never these two rules.
-        if (captureCheck) {
-            CapturePreflight::Settings filterSettings;
-            filterSettings.minSizeEnabled = DownloadManager::instance().captureMinSizeEnabled();
-            filterSettings.minSizeBytes = DownloadManager::instance().captureMinSizeBytes();
-            filterSettings.skipWebPages = DownloadManager::instance().skipWebPagesEnabled();
-            if (filterSettings.minSizeEnabled || filterSettings.skipWebPages) {
-                const CapturePreflight::Result preflight = CapturePreflight::evaluate(
-                    url, CapturePreflight::head(url, injected.headers), filterSettings);
-                if (!preflight.allow) {
-                    sendJsonResponse(guard, 400, {{"error", preflight.reason}}, allowedOrigin);
-                    return;
-                }
-            }
+        // Automatic browser captures respect the file-format block list against
+        // the filename the browser supplied as well as the URL. CDN URLs often
+        // have no extension, while the real filename (e.g. photo.jpg) does.
+        // bypassFilter stays the explicit override for context-menu and
+        // "capture every link" actions.
+        if (captureCheck && !bypassFilter && !filename.isEmpty() &&
+            !DownloadManager::instance().isFileNameFormatAllowed(filename)) {
+            sendJsonResponse(guard, 400, {{"error", "Blocked by download file-format filter"}}, allowedOrigin);
+            return;
         }
 
         int id;
@@ -443,7 +432,7 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
                 id = DownloadManager::instance().addDownload(url, fullSavePath, "YtDlp", 16,
                     (wantMp3 || wantPlaylistMp3) ? "mp3" : "mp4", injected.headers, bypassFilter);
             } else {
-                id = DownloadManager::instance().addDownload(url, fullSavePath, "HTTP", 16, "mp4",
+                id = DownloadManager::instance().addDownload(url, fullSavePath, "HTTP", 0, "mp4",
                                                             injected.headers, bypassFilter);
             }
         }
@@ -496,9 +485,11 @@ void LocalServer::handleRequest(QTcpSocket* socket, const QString& method, const
         const QString savePath = obj.value("path").toString();
         const QString sourceUrl = obj.value("url").toString();
         const bool captureCheck = obj.value("captureCheck").toBool(false);
-        if (captureCheck && DownloadManager::instance().captureMinSizeEnabled() &&
-            bytes.size() < DownloadManager::instance().captureMinSizeBytes()) {
-            sendJsonResponse(guard, 400, {{"error", "File is smaller than the minimum capture size"}}, allowedOrigin);
+        // Blob/data URLs have no file extension, so the block list can only be
+        // applied to the filename the extension supplies.
+        if (captureCheck && !filename.isEmpty() &&
+            !DownloadManager::instance().isFileNameFormatAllowed(filename)) {
+            sendJsonResponse(guard, 400, {{"error", "Blocked by download file-format filter"}}, allowedOrigin);
             return;
         }
         const int id = DownloadManager::instance().addInjectedFileBytes(

@@ -74,7 +74,7 @@ cmake --build C:\Qt\Builds\CopperDownloadManager\rel
 
 The release build is automatically deployed to `installer/release/<version>/` by
 `windeployqt`, and the Inno Setup script packages that tree into a single
-`CopperDownloadManager-<version>-setup.exe`. No portable zip is produced: 1.0.2
+`CopperDownloadManager-<version>-setup.exe`. No portable zip is produced: 1.2.0
 ships exactly one Windows setup exe locally and on GitHub.
 
 ## CI
@@ -179,15 +179,20 @@ bypasses the app's include/exclude filter. Holding **Alt**, **Ctrl**, **Shift**
 or **Meta** always leaves the click to the browser. If Copper refuses a URL or
 cannot be reached, the browser performs the normal navigation/download.
 
-Desktop **Settings → Formats → Browser Capture Filters** adds two capture
-exclusions, both enabled by default: skip files smaller than a configurable
-size (**5 MB** initially; enter any MB amount) and never capture web pages
-(normal `text/html`/XHTML links open in the browser instead). They apply to
-browser captures, including blob/data uploads; **Capture every link** does not
-override them. Copper makes a short HEAD check using the same forwarded
-cookies/headers. If HEAD is blocked or omits Content-Length/Content-Type, the
-capture proceeds. Manual Add URL, `copper://`, command-line intake and the API
-without `captureCheck` are unaffected.
+Every browser download is captured unless its file format is on the block list.
+Desktop **Settings → Formats → File Format Filter** controls that list (images
+are blocked by default) plus an optional allow list that is empty by default.
+The block list is matched against the URL path and, for automatic captures, the
+filename the browser supplies, so extensionless CDN links still respect it.
+Blob/data uploads use the supplied filename too.
+
+Explicit actions — **Download with Copper** from the context menu, **Capture
+every link**, and Add URL from the extension page — override the block list.
+Manual Add URL, `copper://`, command-line intake and API requests without
+`captureCheck` are unaffected by browser capture settings. There is no hidden
+minimum file size and no web-page exclusion: small files and `text/html`
+responses are handed to the download engine, which applies its normal
+content handling.
 
 For authenticated sites the extensions forward the cookies the browser exposes
 for the target URL, plus `Referer`, `User-Agent` and explicit page headers. These

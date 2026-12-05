@@ -229,7 +229,7 @@ def validate_dir(label, path, is_firefox):
             ok &= check(os.path.isfile(os.path.join(path, ref)),
                         f"referenced JS exists: {ref}")
 
-    # 1.0.0: instant click interception. The capture script must ship, load at
+    # Instant click interception. The capture script must ship, load at
     # document_start (before the browser can act on the click) and be listed in
     # the manifest; links with a download/archive/installer extension are taken
     # over in the capture phase.
@@ -300,14 +300,14 @@ def validate_dir(label, path, is_firefox):
         ok &= check("bypassFilter" in bg_src,
                     "background forwards bypassFilter for force/capture-every-link mode")
         ok &= check("captureCheck: true" in bg_src,
-                    "background marks browser captures for the app's size/page filters")
+                    "background marks browser captures for the app's block list")
         ok &= check("!result.notInstalled" not in bg_src,
                     "browser fallback is not gated by !result.notInstalled")
         ok &= check("downloads.onCreated" in bg_src,
                     "background auto-captures normal browser downloads (downloads.onCreated)")
         # Fast path: cancel must happen synchronously in the listener, before the
         # async storage/filter/token work that used to let the browser win.
-        on_created = bg_src[bg_src.index("downloads.onCreated"):]
+        on_created = bg_src[bg_src.index("api.downloads.onCreated.addListener"):]
         cancel_at = on_created.find("downloads.cancel")
         async_at = on_created.find("getCurrentEnabledState")
         ok &= check(cancel_at != -1 and (async_at == -1 or cancel_at < async_at),
@@ -327,8 +327,8 @@ def validate_dir(label, path, is_firefox):
                     "context-menu create callbacks read runtime.lastError "
                     "(no unchecked runtime.lastError)")
 
-    # The options page uses the available width: settings share a two-column
-    # grid on wide screens and collapse to one column on narrow ones.
+    # The options page must stay inside any browser window: a fluid card and an
+    # auto-fitting grid instead of a fixed 920 px width / two-column layout.
     page_path = os.path.join(path, "copper.html")
     css_path = os.path.join(path, "copper.css")
     if os.path.isfile(page_path) and os.path.isfile(css_path):
@@ -338,10 +338,12 @@ def validate_dir(label, path, is_firefox):
             page_css = f.read()
         ok &= check('class="settings-grid"' in page_html,
                     "options page groups settings in a responsive grid")
-        ok &= check("grid-template-columns: repeat(2" in page_css,
-                    "options CSS uses two columns on wide screens")
-        ok &= check("@media (max-width: 820px)" in page_css,
-                    "options CSS collapses to one column on narrow screens")
+        ok &= check("width: min(920px, 100%)" in page_css,
+                    "options card uses a fluid width capped at 920 px")
+        ok &= check("repeat(auto-fit, minmax(min(100%, 260px), 1fr))" in page_css,
+                    "options grid auto-fits to the available width")
+        ok &= check("@media (max-width: 640px)" in page_css,
+                    "options CSS has a narrow-screen layout")
 
     # The command-center page (copper.js) runs its own fetches against the local
     # API, so it must carry the token too - otherwise its download list is always

@@ -29,7 +29,7 @@ installer/release/
 Release/
 
 # Duplicated release runtime folders (binaries are built by CI and shipped as
-# release assets, never committed to the repo). 1.0.2 ships a single setup exe
+# release assets, never committed to the repo). 1.2.0 ships a single setup exe
 # on GitHub; the tracked releases/ tree is gone.
 releases/
 

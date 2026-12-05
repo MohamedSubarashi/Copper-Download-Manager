@@ -1,4 +1,4 @@
-COPPER DOWNLOAD MANAGER v1.0.2
+COPPER DOWNLOAD MANAGER v1.2.0
 Third-Party Software Notices
 
 This product includes software developed by third parties.

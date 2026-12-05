@@ -21,17 +21,12 @@ public:
     static DownloadManager& instance();
 
     static bool isFileFormatAllowed(const QString& url);
+    static bool isFileNameFormatAllowed(const QString& name);
     static bool fileFormatFilterEnabled();
     static QStringList includeFileFormats();
     static QStringList excludeFileFormats();
 
-    // Browser-capture filters configurable in Settings -> Formats.
-    static bool captureMinSizeEnabled();
-    static double captureMinSizeMb();
-    static qint64 captureMinSizeBytes();
-    static bool skipWebPagesEnabled();
-
-    int addDownload(const QString& url, const QString& path, const QString& type, int chunks = 16,
+    int addDownload(const QString& url, const QString& path, const QString& type, int chunks = 0,
                     const QString& audioFormat = "mp4",
                     const QMap<QByteArray, QByteArray>& extraHeaders = {},
                     bool bypassFilter = false);

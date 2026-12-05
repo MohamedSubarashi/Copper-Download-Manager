@@ -55,8 +55,7 @@ Run the full integration suite against the deployed exe:
 python tests\integration_test.py "installer\release\<version>\CopperDownloadManager.exe"
 ```
 
-Expected result: `155 passed, 0 failed` with the browser-capture exclusion checks
-enabled. The suite covers
+Expected result: `147 passed, 0 failed`. The suite covers
 launch/intake, single-instance, protocol forwarding, chunked/truncated/
 unknown-length downloads, the copper:// flow, .torrent injection, the
 native-messaging host -> named-pipe injection (ping + byte-exact download),
@@ -77,15 +76,17 @@ points at the deployed `copper_native_host.exe`, that on Windows each browser's
 HKCU host key default value points at such a manifest (the browser locates the
 host through the registry there), and that app-side self-registration
 (`POST /api/register`) hands the token to an authorized extension origin while
-refusing a website or missing Origin. From v1.0.1 it also verifies rejection of
+refusing a website or missing Origin. It also verifies rejection of
 CRLF/`Host` injected headers and malformed blob payloads, forwarding of browser
 cookies/Referer/User-Agent/Authorization to the server on every request,
 `bypassFilter` acceptance of a normally excluded image, and byte-exact blob
-uploads that appear as completed download rows. It also pins the new browser
-capture exclusions: the 5 MB default, the user-editable threshold, the
-web-page refusal (by URL and by `text/html` HEAD response), unknown-size
-capture, `bypassFilter` precedence, blob size checks, and the fact that
-manual/explicit intake without `captureCheck` is unchanged.
+uploads that appear as completed download rows. From v1.2.0 it verifies that
+browser captures are only block-list filtered: small files and `text/html`
+responses reach the engine, empty `userAgent`/`referer` values are treated as
+absent, extensionless URLs are matched against the supplied filename, small
+blobs are accepted, blocked blob filenames are refused, and `bypassFilter`
+still overrides the block list. Manual/explicit intake without `captureCheck`
+is unchanged.
 
 Unit tests (QtTest) — run before the suite:
 
@@ -112,10 +113,9 @@ malformed ID), that `isExtensionAllowed` recognizes exactly the persisted IDs,
 and (on Windows) that each browser's HKCU host key default value is written and
 points at an existing manifest.
 
-Three cases cover the browser-capture preflight: the pure size/page policy,
-"unknown means capture" with disabled rules and redirects, and a bounded HEAD
-request that confirms forwarded cookies/Authorization reach the server and
-that HTML metadata is read without logging raw values.
+One injected-header case covers empty optional context: a present-but-empty
+`userAgent` or `referer` is treated as absent (so older extensions keep
+working), while CR/LF and oversized values are still rejected.
 
 One case is opt-in, because the rest of the suite is offline and this one
 downloads real videos from YouTube (about 140 MB):
@@ -125,8 +125,8 @@ $env:COPPER_IT_REAL_PLAYLIST = "1"
 python tests\integration_test.py "installer\release\<version>\CopperDownloadManager.exe"
 ```
 
-Expected result: `124 passed, 0 failed` (117 offline checks + the 7
-real-playlist checks; not executed during the 0.4.0 validation cycle).
+Expected result: `154 passed, 0 failed` (147 offline checks + the 7
+real-playlist checks; not executed in the standard offline validation).
 It needs yt-dlp and ffmpeg in the app's
 tools folder (`%APPDATA%\Copper\Copper Download Manager\tools\`) and network
 access. It fetches a fixed playlist, ticks two of its items (positions 11 and
@@ -135,6 +135,18 @@ tick order, with the rows pointing at them. Earlier runs leave their own job for
 that playlist behind - the app resumes interrupted jobs at startup - so the case
 parks those jobs first; two jobs writing one folder would make the result
 unreadable.
+
+A second opt-in check downloads a real-world, range-hosted file that used to fail
+with `429 Too Many Requests` on a burst of range requests:
+
+```powershell
+$env:COPPER_IT_REAL_URL = "https://example.com/large.mp4"
+python tests\integration_test.py "installer\release\<version>\CopperDownloadManager.exe"
+```
+
+Expected result: `149 passed, 0 failed` (147 offline checks + 2 real-world
+checks). It asserts the transfer reaches `Completed` and the on-disk size equals
+the server's `Content-Length`, then deletes the downloaded file.
 
 Note: the suite leaves rows in the app database between runs. Tests that look a
 job up by URL use a unique playlist id per run, so a leftover row from an
@@ -174,8 +186,8 @@ language on disk that `CMakeLists.txt` never compiles, or a locale set that no
 longer matches the browser extensions.
 
 Extension sources ship directly under `extensions/Chrome` and
-`extensions/Firefox`; there are no tracked zips. 1.0.0 removed the zip
-packaging step from both the repo and CI (the release asset is the setup exe).
+`extensions/Firefox`; there are no tracked zips. The zip packaging step was
+removed from both the repo and CI (the release asset is the setup exe).
 Load the source directory as an unpacked extension for testing.
 
 ## 4. Manual QA checklist
@@ -196,24 +208,25 @@ Run through these before publishing.
       downloads fail with `401 unauthorized`).
 
 
-### Browser capture exclusions
-- [ ] Settings → Formats → Browser Capture Filters shows both options enabled,
-      with `5.0 MB` as the default minimum size.
-- [ ] A plain HTTP file under the configured size is left to the browser, and
-      no download row is created in Copper.
-- [ ] Changing the MB value changes which files are refused after restart.
-- [ ] A normal `text/html` link opens in the browser instead of being captured,
-      even with **Capture every link** enabled.
-- [ ] With HEAD blocked or no Content-Length, the browser capture still reaches
-      Copper (unknown metadata is allowed).
-- [ ] Authenticated links still work: the HEAD check receives the same cookies,
-      Referer, User-Agent and Authorization as the real download.
+### Browser capture policy
+- [ ] A normal browser download of any size is captured unless its format is on
+      the block list; images are blocked by default.
+- [ ] A small file (well under the old 5 MB threshold) still produces a row.
+- [ ] A `text/html` response is handed to the engine rather than refused.
+- [ ] An extensionless CDN URL whose supplied filename has a blocked extension
+      is refused for automatic captures.
+- [ ] **Download with Copper**, **Capture every link** and Add URL still
+      override the block list.
+- [ ] Authenticated links still forward cookies, Referer, User-Agent and
+      Authorization for the real download.
+- [ ] Upgrading the desktop app alone fixes captures from an older extension
+      that sends empty `userAgent`/`referer` strings.
 
 ### Layout
-- [ ] Desktop Settings → Formats shows both filter groups side by side at the
-      default window width; nothing is clipped vertically.
-- [ ] Extension options use two columns on a wide window and collapse to one
-      column when the window is narrow.
+- [ ] Desktop Settings opens fully visible (Save/Close reachable) on an 800×600
+      screen and on a high-DPI/scaled display; tab content scrolls if needed.
+- [ ] Extension options fit narrow windows (320 px) and wide ones without
+      horizontal scrolling; the grid reflows automatically.
 
 ### Core downloads
 - [ ] Add a plain HTTP download; confirm chunked multi-connection progress and
@@ -321,7 +334,7 @@ Run through these before publishing.
 - [ ] MinGW runtime DLLs (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`,
       `libwinpthread-1.dll`) are present and covered by the notices file.
 - [ ] Create the Windows setup exe and confirm the CI packaging smoke check
-      passes. Do not create a portable zip: 1.0.2 ships exactly one exe.
+      passes. Do not create a portable zip: 1.2.0 ships exactly one exe.
 - [ ] `THIRD-PARTY-NOTICES.txt` lists every bundled third-party component with
       license, copyright, and source.
 - [ ] Stage `installer/CopperDownloadManager-<version>-setup.exe` plus the
@@ -331,7 +344,7 @@ Run through these before publishing.
 
 ## 6. Code signing (preparation)
 
-No signing certificate was available for 1.0.2, so the exe is unsigned and
+No signing certificate was available for 1.2.0, so the exe is unsigned and
 Windows SmartScreen may warn on first run. When a certificate exists:
 
 1. Register a sign tool with ISCC, e.g.

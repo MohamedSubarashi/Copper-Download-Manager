@@ -1,6 +1,7 @@
 #include "core/ChunkedDownloader.h"
 #include "utils/Logger.h"
 #include "utils/FileNameSanitizer.h"
+#include "utils/RetryPolicy.h"
 #include "db/DatabaseManager.h"
 #include <QUrl>
 #include <QFileInfo>
@@ -33,6 +34,11 @@ ChunkedDownloader::ChunkedDownloader(QObject* parent)
     , lastActivityMs(0)
     , nam(new QNetworkAccessManager(this))
     , headReply(nullptr)
+    , maxConcurrency(1)
+    , concurrencyLimit(1)
+    , successStreak(0)
+    , chunkAttemptLimit(4)
+    , pumpTimer(new QTimer(this))
     , limitBytesPerSec(0)
     , throttleBudget(0)
     , throttleRemaining(0)
@@ -49,6 +55,9 @@ ChunkedDownloader::ChunkedDownloader(QObject* parent)
     drainTimer->setInterval(200);
     connect(drainTimer, &QTimer::timeout, this, &ChunkedDownloader::onDrainTimer);
     throttleTimer.start();
+
+    pumpTimer->setSingleShot(true);
+    connect(pumpTimer, &QTimer::timeout, this, &ChunkedDownloader::pumpChunks);
 }
 
 ChunkedDownloader::~ChunkedDownloader() {
@@ -211,6 +220,12 @@ void ChunkedDownloader::startDownload(const QString& url, const QString& filePat
     downloadedBytes = 0;
     totalBytes = 0;
     lastActivityMs = QDateTime::currentMSecsSinceEpoch();
+    maxConcurrency = qMin(totalChunks, 8);
+    concurrencyLimit = qMin(maxConcurrency, 4);
+    successStreak = 0;
+    const int retries = qBound(0, DatabaseManager::instance().getSetting("maxRetries", "3").toInt(), 10);
+    chunkAttemptLimit = qBound(2, retries + 1, 8);
+    if (pumpTimer) pumpTimer->stop();
     // Fresh attempt: validators and any in-flight violation state are re-learned
     // from the new HEAD response. rangeViolationRestarted/forceNoRange are kept
     // on purpose - they record what we already learned about this server so a
@@ -219,6 +234,7 @@ void ChunkedDownloader::startDownload(const QString& url, const QString& filePat
     respLastModified.clear();
     attachingIfRange = false;
     pendingRangeViolation = false;
+    failureRetryable = false;
 
     resetThrottleState();
 
@@ -326,6 +342,8 @@ void ChunkedDownloader::checkFallbackReply(QNetworkReply* reply) {
 
     if (reply->error() != QNetworkReply::NoError) {
         const QString failure = classifyHttpFailure(reply);
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        failureRetryable = isRetryableStatus(status) || isTransientNetworkError(reply->error());
         Logger::instance().error("Fallback GET failed: " + failure);
         emit downloadFailed(downloadId, failure);
         reply->deleteLater();
@@ -446,19 +464,18 @@ void ChunkedDownloader::setupChunks(qint64 totalSize) {
     chunks.clear();
 
     if (totalSize <= 0 || !supportsRange) {
+        totalChunks = 1;
         ChunkState chunk;
         chunk.index = 0;
         chunk.startByte = 0;
         chunk.endByte = -1;
         chunk.downloaded = 0;
         chunks.append(chunk);
-
-        if (!startChunkRequest(chunks.last())) {
-            downloading = false;
-            cleanupChunks();
-            return;
-        }
+        maxConcurrency = 1;
+        concurrencyLimit = 1;
+        successStreak = 0;
         hangTimer->start();
+        pumpChunks();
         return;
     }
 
@@ -468,6 +485,14 @@ void ChunkedDownloader::setupChunks(qint64 totalSize) {
         chunkSize = totalSize;
     }
 
+    // Slow start: at most four ranges in flight initially, even when the
+    // configured chunk count is higher. Strict CDNs answer a large burst with
+    // 429; the pump widens the window again after sustained successes and
+    // collapses it to one connection when the server pushes back.
+    maxConcurrency = qMin(totalChunks, 8);
+    concurrencyLimit = qMin(maxConcurrency, 4);
+    successStreak = 0;
+
     for (int i = 0; i < totalChunks; i++) {
         ChunkState chunk;
         chunk.index = i;
@@ -475,15 +500,10 @@ void ChunkedDownloader::setupChunks(qint64 totalSize) {
         chunk.endByte = (i == totalChunks - 1) ? (totalSize - 1) : ((i + 1) * chunkSize - 1);
         chunk.downloaded = 0;
         chunks.append(chunk);
-
-        if (!startChunkRequest(chunks.last())) {
-            downloading = false;
-            cleanupChunks();
-            return;
-        }
     }
 
     hangTimer->start();
+    pumpChunks();
 }
 
 QNetworkRequest ChunkedDownloader::buildChunkRequest(qint64 fromByte, qint64 toByte) const {
@@ -506,13 +526,250 @@ QNetworkRequest ChunkedDownloader::buildChunkRequest(qint64 fromByte, qint64 toB
     return request;
 }
 
+bool ChunkedDownloader::isRetryableStatus(int status) {
+    return RetryPolicy::isRetryableHttpStatus(status);
+}
+
+bool ChunkedDownloader::isTransientNetworkError(QNetworkReply::NetworkError error) {
+    switch (error) {
+        case QNetworkReply::TemporaryNetworkFailureError:
+        case QNetworkReply::NetworkSessionFailedError:
+        case QNetworkReply::TimeoutError:
+        case QNetworkReply::RemoteHostClosedError:
+        case QNetworkReply::ProxyConnectionClosedError:
+        case QNetworkReply::ProxyTimeoutError:
+        case QNetworkReply::UnknownNetworkError:
+            return true;
+        default:
+            return false;
+    }
+}
+
+qint64 ChunkedDownloader::parseRetryAfterMs(const QByteArray& value) const {
+    return RetryPolicy::parseRetryAfterMs(value, QDateTime::currentDateTimeUtc());
+}
+
+qint64 ChunkedDownloader::retryDelayMs(const ChunkState& chunk) const {
+    if (chunk.retryAfterMs >= 0) return qMax<qint64>(250, chunk.retryAfterMs);
+    return RetryPolicy::backoffDelayMs(chunk.attempts, chunk.index);
+}
+
+bool ChunkedDownloader::isChunkComplete(const ChunkState& chunk) const {
+    if (chunk.completed) return true;
+    if (chunk.endByte >= 0) {
+        return chunk.downloaded >= (chunk.endByte - chunk.startByte + 1);
+    }
+    if (totalBytes > 0) return chunk.downloaded >= totalBytes;
+    return false;
+}
+
+bool ChunkedDownloader::hasPermanentError() const {
+    for (const ChunkState& chunk : chunks) {
+        if (chunk.error && !chunk.retryable) return true;
+    }
+    return false;
+}
+
+void ChunkedDownloader::noteChunkSuccess() {
+    successStreak++;
+    // Ramp back towards the configured window only after a sustained run of
+    // clean chunk completions; a single burst of 429s collapses it to one.
+    if (concurrencyLimit < maxConcurrency && successStreak >= qMax(4, concurrencyLimit)) {
+        concurrencyLimit++;
+        successStreak = 0;
+        Logger::instance().info("Download " + QString::number(downloadId) +
+                                ": increasing parallel range requests to " +
+                                QString::number(concurrencyLimit));
+    }
+}
+
+void ChunkedDownloader::noteRateLimit() {
+    successStreak = 0;
+    if (concurrencyLimit > 1) {
+        Logger::instance().warning("Download " + QString::number(downloadId) +
+                                   ": server rate-limited ranged requests; switching to a single connection");
+        concurrencyLimit = 1;
+    }
+}
+
+void ChunkedDownloader::schedulePump(qint64 delayMs) {
+    if (!downloading || paused || cancelled) return;
+    delayMs = qMax<qint64>(0, delayMs);
+    if (pumpTimer->isActive() && pumpTimer->remainingTime() <= delayMs) return;
+    pumpTimer->start(int(qMin<qint64>(delayMs, 120000)));
+}
+
+void ChunkedDownloader::pumpChunks() {
+    if (!downloading || paused || cancelled) return;
+    if (chunks.isEmpty()) return;
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    int active = 0;
+    for (const ChunkState& chunk : chunks) {
+        if (chunk.reply || chunk.file) active++;
+    }
+
+    // A permanent failure (404, malformed range, 200-for-range) stops new work;
+    // let the in-flight replies drain, then evaluateCompletion fails the item
+    // or performs the one range-violation restart.
+    if (hasPermanentError()) {
+        if (active == 0) evaluateCompletion();
+        return;
+    }
+
+    for (ChunkState& chunk : chunks) {
+        if (chunk.reply || chunk.file) continue;
+        if (isChunkComplete(chunk)) continue;
+        // A retryable failure is pending, not finished: pumpChunks must be
+        // able to start it again once its backoff has elapsed.
+        if (chunk.error && !chunk.retryable) continue;
+        if (chunk.retryAtMs > now) {
+            schedulePump(chunk.retryAtMs - now);
+            continue;
+        }
+        if (active >= concurrencyLimit) continue;
+        if (!startChunkRequest(chunk)) return;
+        active++;
+    }
+
+    bool stillActive = false;
+    bool pendingNow = false;
+    bool retryLater = false;
+    for (const ChunkState& chunk : chunks) {
+        if (chunk.reply || chunk.file) {
+            stillActive = true;
+            continue;
+        }
+        if (isChunkComplete(chunk)) continue;
+        if (chunk.error && !chunk.retryable) continue;
+        if (chunk.retryAtMs > now) {
+            retryLater = true;
+            schedulePump(chunk.retryAtMs - now);
+        } else {
+            pendingNow = true;
+        }
+    }
+
+    if (!stillActive && !pendingNow && !retryLater) evaluateCompletion();
+}
+
+void ChunkedDownloader::evaluateCompletion() {
+    if (!downloading) return;
+    if (paused || cancelled) {
+        downloading = false;
+        return;
+    }
+
+    bool hasError = false;
+    QString errorMsg;
+    for (const ChunkState& chunk : chunks) {
+        if (chunk.reply || chunk.file) return;   // still in flight
+        if (!isChunkComplete(chunk)) {
+            if (chunk.error) {
+                hasError = true;
+                if (errorMsg.isEmpty()) errorMsg = chunk.errorMessage;
+            } else {
+                return;   // waiting on a retry or a pending request
+            }
+        }
+    }
+
+    speedTimer->stop();
+    hangTimer->stop();
+    speed = 0;
+
+    // Range-contract violation: restart the whole attempt ONCE instead of
+    // failing outright - the first time it is almost always a server that
+    // advertises Accept-Ranges but ignores Range, or an If-Range resume whose
+    // validator reported the remote file changed.
+    if (pendingRangeViolation && !rangeViolationRestarted) {
+        rangeViolationRestarted = true;
+        bool remoteChanged = attachingIfRange;
+        if (!remoteChanged) {
+            // Remember that this server ignores Range headers: the restart must
+            // go out as a single stream (startDownload re-reads the HEAD
+            // response, and forceNoRange keeps supportsRange false).
+            forceNoRange = true;
+        }
+        Logger::instance().warning(
+            "Ranged request was answered with 200 OK; restarting download as "
+            + QString(remoteChanged ? "a fresh transfer (remote file changed)"
+                                    : "a single-stream transfer"));
+        pendingRangeViolation = false;
+        cleanupChunks();          // replies/files are already null here
+        cleanupTempFiles();       // drop stale partial data - never reuse it
+        downloadedBytes = 0;
+        startDownload(downloadUrl, saveFilePath, totalChunks, downloadId);
+        return;
+    }
+
+    if (hasError) {
+        // Keep the verified bytes of completed chunks and any valid prefix of a
+        // failed one so an automatic or manual retry resumes instead of starting
+        // the whole transfer over.
+        failureRetryable = false;
+        for (const ChunkState& chunk : chunks) {
+            if (chunk.exhausted) {
+                failureRetryable = true;
+                break;
+            }
+        }
+        persistResumeState();
+        emit downloadFailed(downloadId, errorMsg);
+        downloading = false;
+        return;
+    }
+
+    for (const ChunkState& chunk : chunks) {
+        if (!isChunkComplete(chunk)) {
+            persistResumeState();
+            emit downloadFailed(downloadId, tr("Download stopped before every byte range was received."));
+            downloading = false;
+            return;
+        }
+    }
+
+    if (!mergeChunks()) {
+        emit downloadFailed(downloadId,
+            tr("Failed to assemble the final file: on-disk size verification failed (see log for details)."));
+        downloading = false;
+        return;
+    }
+
+    qint64 finalSize = QFileInfo(saveFilePath).size();
+    if (totalBytes > 0 && finalSize != totalBytes) {
+        Logger::instance().error("Download size mismatch: " + QString::number(finalSize) + " vs expected " + QString::number(totalBytes) + " bytes");
+        emit downloadFailed(downloadId,
+            tr("Download size mismatch: the final file is %1 bytes, expected %2 bytes.")
+                .arg(finalSize)
+                .arg(totalBytes));
+        downloading = false;
+        return;
+    }
+
+    qint64 finalTotal = totalBytes > 0 ? totalBytes : finalSize;
+    emit downloadProgress(downloadId, finalTotal, finalTotal);
+    emit downloadFinished(downloadId);
+    downloading = false;
+}
+
 bool ChunkedDownloader::startChunkRequest(ChunkState& chunk) {
     // Already fully on disk: nothing to request (the file handle stays closed,
     // so the all-done check counts it as finished).
     qint64 expected = (chunk.endByte >= 0) ? (chunk.endByte - chunk.startByte + 1) : -1;
-    if (expected >= 0 && chunk.downloaded >= expected) return true;
+    if (expected >= 0 && chunk.downloaded >= expected) {
+        chunk.completed = true;
+        return true;
+    }
 
-    bool append = chunk.downloaded > 0;
+    bool append = chunk.downloaded > 0 && chunk.endByte >= 0;
+    // A single-stream transfer cannot resume by appending: a retry (or a new
+    // GET after Unknown-length) must restart that stream from byte zero so the
+    // two bodies cannot be concatenated into a corrupt file.
+    if (chunk.endByte < 0 && chunk.downloaded > 0) {
+        downloadedBytes = qMax<qint64>(qint64(0), downloadedBytes - chunk.downloaded);
+        chunk.downloaded = 0;
+    }
     QFile* file = new QFile(chunkFilePath(chunk.index));
     QIODevice::OpenMode mode = QIODevice::WriteOnly | (append ? QIODevice::Append : QIODevice::Truncate);
     if (!file->open(mode)) {
@@ -528,6 +785,14 @@ bool ChunkedDownloader::startChunkRequest(ChunkState& chunk) {
     chunk.requestStart = chunk.requestedRange ? (chunk.startByte + chunk.downloaded) : -1;
     // Unranged requests have no response contract to verify.
     chunk.responseValidated = !chunk.requestedRange;
+    chunk.completed = false;
+    chunk.error = false;
+    chunk.errorMessage.clear();
+    chunk.retryable = false;
+    chunk.exhausted = false;
+    chunk.retryAfterMs = -1;
+    chunk.retryAtMs = 0;
+    chunk.attempts++;
 
     QNetworkRequest request = chunk.requestedRange
         ? buildChunkRequest(chunk.requestStart, chunk.endByte)
@@ -541,6 +806,7 @@ bool ChunkedDownloader::startChunkRequest(ChunkState& chunk) {
     connect(reply, &QNetworkReply::errorOccurred, this, &ChunkedDownloader::onChunkError);
     return true;
 }
+
 
 bool ChunkedDownloader::validateChunkResponse(ChunkState& chunk) {
     QNetworkReply* reply = chunk.reply;
@@ -561,8 +827,13 @@ bool ChunkedDownloader::validateChunkResponse(ChunkState& chunk) {
     }
     if (status != 206) {
         chunk.error = true;
-        chunk.errorMessage = tr("Unexpected HTTP status %1 for a ranged request (expected 206)").arg(status);
+        chunk.retryable = isRetryableStatus(status);
+        chunk.retryAfterMs = chunk.retryable ? parseRetryAfterMs(reply->rawHeader("Retry-After")) : -1;
+        chunk.errorMessage = isRetryableStatus(status)
+            ? classifyHttpFailure(reply)
+            : tr("Unexpected HTTP status %1 for a ranged request (expected 206)").arg(status);
         Logger::instance().error("Chunk " + QString::number(chunk.index) + ": " + chunk.errorMessage);
+        if (chunk.retryable && (status == 429 || status == 503)) noteRateLimit();
         return false;
     }
 
@@ -631,6 +902,12 @@ void ChunkedDownloader::onChunkReadyRead() {
 
     if (!target->responseValidated) {
         if (!validateChunkResponse(*target)) {
+            if (target->retryable) {
+                // A transient per-chunk failure (429/5xx) must not cancel the
+                // healthy siblings: keep their bytes, retry just this range.
+                if (target->reply) target->reply->abort();
+                return;
+            }
             // This chunk cannot complete; abort every transfer first into a
             // local list so the all-done handling (which may restart the whole
             // download and clear `chunks`) runs outside this loop.
@@ -686,155 +963,104 @@ void ChunkedDownloader::onChunkFinished() {
     QNetworkReply* reply = qobject_cast<QNetworkReply*>(sender());
     if (!reply) return;
 
-    bool matched = false;
-    for (ChunkState& chunk : chunks) {
-        if (chunk.reply == reply) {
-            matched = true;
-            // Validate here as well: a reply can finish without ever emitting
-            // readyRead (e.g. an immediate 200/4xx with an empty body).
-            if (!chunk.responseValidated && reply->error() == QNetworkReply::NoError) {
-                if (validateChunkResponse(chunk)) {
-                    chunk.responseValidated = true;
-                } else {
-                    // This chunk cannot complete; abort the siblings (collected
-                    // into a local list first: the all-done handling below may
-                    // restart the download and clear `chunks`).
-                    QList<QNetworkReply*> pending;
-                    for (ChunkState& sibling : chunks) {
-                        if (sibling.reply && sibling.reply != reply) pending.append(sibling.reply);
-                    }
-                    for (QNetworkReply* pendingReply : pending) {
-                        pendingReply->abort();
-                    }
-                }
-                // On failure chunk.error is already set by the validator and the
-                // tail drain below is skipped (it only runs when validated).
-            }
+    int finishedIndex = -1;
+    for (int i = 0; i < chunks.size(); i++) {
+        ChunkState& chunk = chunks[i];
+        if (chunk.reply != reply) continue;
+        finishedIndex = i;
 
-            if (reply->error() != QNetworkReply::NoError && reply->error() != QNetworkReply::OperationCanceledError && !chunk.error) {
-                const QString failure = classifyHttpFailure(reply);
-                Logger::instance().error("Chunk " + QString::number(chunk.index) + " error: " + failure);
-                chunk.error = true;
-                chunk.errorMessage = failure;
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (!chunk.responseValidated && !chunk.error && httpStatus > 0) {
+            if (validateChunkResponse(chunk)) {
+                chunk.responseValidated = true;
             }
-
-            // A clean finish can leave trailing bytes buffered that never arrived
-            // via readyRead; drain them into the file or they are lost. Never
-            // drain an unvalidated response: it may be a full-body 200 reply to a
-            // ranged request, and writing it would corrupt the chunk file.
-            if (!paused && !cancelled && reply->error() == QNetworkReply::NoError && chunk.responseValidated) {
-                QByteArray tail = reply->readAll();
-                if (!tail.isEmpty() && chunk.file) {
-                    chunk.file->write(tail);
-                    chunk.downloaded += tail.size();
-                    downloadedBytes += tail.size();
-                    lastActivityMs = QDateTime::currentMSecsSinceEpoch();
-                    emit downloadProgress(downloadId, downloadedBytes, totalBytes);
-                }
-            }
-
-            if (chunk.file) {
-                chunk.file->close();
-                chunk.file->deleteLater();
-                chunk.file = nullptr;
-            }
-            reply->deleteLater();
-            chunk.reply = nullptr;
-            break;
+            // validateChunkResponse classifies 429/5xx as retryable on this one
+            // chunk only. Healthy siblings keep running: a burst of 429s must
+            // not fail (or cancel) ranges that the server already served.
         }
+
+        if (reply->error() != QNetworkReply::NoError &&
+            reply->error() != QNetworkReply::OperationCanceledError && !chunk.error) {
+            const QString failure = classifyHttpFailure(reply);
+            Logger::instance().error("Chunk " + QString::number(chunk.index) + " error: " + failure);
+            chunk.error = true;
+            chunk.errorMessage = failure;
+            chunk.retryable = isTransientNetworkError(reply->error());
+            chunk.retryAfterMs = chunk.retryable
+                ? parseRetryAfterMs(reply->rawHeader("Retry-After")) : -1;
+        }
+
+        // A clean finish can leave trailing bytes buffered that never arrived
+        // via readyRead; drain them into the file or they are lost. Never drain
+        // an unvalidated response: it may be a full-body 200 reply to a ranged
+        // request, and writing it would corrupt the chunk file.
+        if (!paused && !cancelled && reply->error() == QNetworkReply::NoError &&
+            chunk.responseValidated && !chunk.error) {
+            QByteArray tail = reply->readAll();
+            if (!tail.isEmpty() && chunk.file) {
+                chunk.file->write(tail);
+                chunk.downloaded += tail.size();
+                downloadedBytes += tail.size();
+                lastActivityMs = QDateTime::currentMSecsSinceEpoch();
+                emit downloadProgress(downloadId, downloadedBytes, totalBytes);
+            }
+        }
+
+        if (chunk.file) {
+            chunk.file->close();
+            chunk.file->deleteLater();
+            chunk.file = nullptr;
+        }
+        reply->deleteLater();
+        chunk.reply = nullptr;
+        break;
     }
 
     // A reply that was already detached (aborted during cleanup or a restart)
-    // must not drive the all-done logic: the state it describes is no longer ours.
-    if (!matched) return;
+    // must not drive completion: the state it describes no longer belongs to us.
+    if (finishedIndex < 0) return;
+    if (paused || cancelled || !downloading) return;
 
-    bool allDone = true;
-    for (const ChunkState& chunk : chunks) {
-        if (chunk.reply != nullptr || chunk.file != nullptr) {
-            allDone = false;
-            break;
+    ChunkState& finished = chunks[finishedIndex];
+
+    if (!finished.error) {
+        if (isChunkComplete(finished)) {
+            finished.completed = true;
+            noteChunkSuccess();
+        } else if (finished.endByte < 0) {
+            // Unknown-length single stream: a clean end of body is success.
+            finished.completed = true;
+            noteChunkSuccess();
+        } else {
+            // The connection ended cleanly but short of the promised range
+            // (server closed early): retry this range, never merge a gap.
+            finished.error = true;
+            finished.errorMessage = tr("The connection closed before the byte range completed.");
+            finished.retryable = true;
+            finished.retryAfterMs = -1;
         }
     }
 
-    if (allDone) {
-        // A failure/cancel path that already gave up on this attempt may have
-        // arrived here through a re-entrant abort chain; never merge in that case.
-        if (!downloading) return;
-
-        speedTimer->stop();
-        hangTimer->stop();
-        speed = 0;
-
-        if (paused || cancelled) {
-            downloading = false;
-            return;
+    if (finished.error && finished.retryable) {
+        if (finished.attempts < chunkAttemptLimit) {
+            const qint64 delay = retryDelayMs(finished);
+            finished.retryAtMs = QDateTime::currentMSecsSinceEpoch() + delay;
+            Logger::instance().warning("Chunk " + QString::number(finished.index) +
+                ": transient failure, retrying in " + QString::number(delay) + " ms (attempt " +
+                QString::number(finished.attempts + 1) + "/" + QString::number(chunkAttemptLimit) + ")");
+        } else {
+            finished.retryable = false;
+            finished.exhausted = true;
+            finished.errorMessage = tr("Giving up after %1 attempts: %2")
+                .arg(finished.attempts).arg(finished.errorMessage);
         }
-
-        // Range-contract violation: restart the whole attempt ONCE instead of
-        // failing outright - the first time it is almost always a server that
-        // advertises Accept-Ranges but ignores Range, or an If-Range resume
-        // whose validator reported the remote file changed.
-        if (pendingRangeViolation && !rangeViolationRestarted) {
-            rangeViolationRestarted = true;
-            bool remoteChanged = attachingIfRange;
-            if (!remoteChanged) {
-                // Remember that this server ignores Range headers: the restart
-                // must go out as a single stream (startDownload re-reads the
-                // HEAD response, and forceNoRange keeps supportsRange false).
-                forceNoRange = true;
-            }
-            Logger::instance().warning(
-                "Ranged request was answered with 200 OK; restarting download as "
-                + QString(remoteChanged ? "a fresh transfer (remote file changed)"
-                                        : "a single-stream transfer"));
-            pendingRangeViolation = false;
-            cleanupChunks();          // replies/files are already null here
-            cleanupTempFiles();       // drop stale partial data - never reuse it
-            downloadedBytes = 0;
-            startDownload(downloadUrl, saveFilePath, totalChunks, downloadId);
-            return;
-        }
-
-        bool hasError = false;
-        QString errorMsg;
-        for (const ChunkState& chunk : chunks) {
-            if (chunk.error) {
-                hasError = true;
-                errorMsg = chunk.errorMessage;
-            }
-        }
-
-        if (hasError) {
-            emit downloadFailed(downloadId, errorMsg);
-            downloading = false;
-            return;
-        }
-
-        if (!mergeChunks()) {
-            emit downloadFailed(downloadId,
-                tr("Failed to assemble the final file: on-disk size verification failed (see log for details)."));
-            downloading = false;
-            return;
-        }
-
-        qint64 finalSize = QFileInfo(saveFilePath).size();
-        if (totalBytes > 0 && finalSize != totalBytes) {
-            Logger::instance().error("Download size mismatch: " + QString::number(finalSize) + " vs expected " + QString::number(totalBytes) + " bytes");
-            emit downloadFailed(downloadId,
-                tr("Download size mismatch: the final file is %1 bytes, expected %2 bytes.")
-                    .arg(finalSize)
-                    .arg(totalBytes));
-            downloading = false;
-            return;
-        }
-
-        qint64 finalTotal = totalBytes > 0 ? totalBytes : finalSize;
-        emit downloadProgress(downloadId, finalTotal, finalTotal);
-        emit downloadFinished(downloadId);
-        downloading = false;
     }
+
+    // pumpChunks starts pending ranges (and due retries) within the adaptive
+    // window, schedules the next retry tick, and calls evaluateCompletion when
+    // nothing is left in flight.
+    pumpChunks();
 }
-
 void ChunkedDownloader::onChunkError(QNetworkReply::NetworkError error) {
     if (error == QNetworkReply::OperationCanceledError) return;
 
@@ -981,6 +1207,8 @@ void ChunkedDownloader::pause() {
     if (!downloading || paused) return;
     paused = true;
 
+    if (pumpTimer) pumpTimer->stop();
+
     for (ChunkState& chunk : chunks) {
         if (chunk.reply) {
             chunk.reply->abort();
@@ -1011,18 +1239,17 @@ void ChunkedDownloader::resume() {
     // change since the pause answers 200 OK instead of mixing file versions.
     attachingIfRange = true;
 
-    for (ChunkState& chunk : chunks) {
-        if (chunk.reply == nullptr && chunk.downloaded < (chunk.endByte - chunk.startByte + 1)) {
-            if (!startChunkRequest(chunk)) {
-                downloading = false;
-                cleanupChunks();
-                return;
-            }
-        }
+    // Do not launch every range at once on resume either: the same adaptive
+    // window that protects the first attempt protects this one.
+    maxConcurrency = qMin(totalChunks, 8);
+    if (concurrencyLimit < 1 || concurrencyLimit > maxConcurrency) {
+        concurrencyLimit = qMin(maxConcurrency, 4);
     }
+    successStreak = 0;
 
     speedTimer->start(1000);
     hangTimer->start();
+    pumpChunks();
     Logger::instance().info("Download resumed (id: " + QString::number(downloadId) + ")");
 }
 
@@ -1041,6 +1268,12 @@ void ChunkedDownloader::resumeFromState(const QString& url, const QString& fileP
     lastActivityMs = QDateTime::currentMSecsSinceEpoch();
 
     resetThrottleState();
+    if (pumpTimer) pumpTimer->stop();
+    maxConcurrency = qMin(totalChunks, 8);
+    concurrencyLimit = qMin(maxConcurrency, 4);
+    successStreak = 0;
+    const int retries = qBound(0, DatabaseManager::instance().getSetting("maxRetries", "3").toInt(), 10);
+    chunkAttemptLimit = qBound(2, retries + 1, 8);
 
     // Validators recorded when the download first ran: If-Range on the resumed
     // requests makes the server refuse (200 OK) if the remote file changed, so
@@ -1052,6 +1285,7 @@ void ChunkedDownloader::resumeFromState(const QString& url, const QString& fileP
     pendingRangeViolation = false;
     rangeViolationRestarted = false;
     forceNoRange = false;
+    failureRetryable = false;
 
     // If the target already exists and is EXACTLY complete, this download
     // finished before the app stopped. Anything else (short OR oversized) is
@@ -1102,15 +1336,6 @@ void ChunkedDownloader::resumeFromState(const QString& url, const QString& fileP
         chunk.downloaded = onDisk;
         downloadedBytes += chunk.downloaded;
         chunks.append(chunk);
-
-        // startChunkRequest opens the file (append when partially written,
-        // truncate for a restarted chunk) and issues the exact remaining range;
-        // complete chunks are left untouched with no reply.
-        if (!startChunkRequest(chunks.last())) {
-            downloading = false;
-            cleanupChunks();
-            return;
-        }
     }
 
     if (downloadedBytes >= totalBytes) {
@@ -1130,6 +1355,7 @@ void ChunkedDownloader::resumeFromState(const QString& url, const QString& fileP
     speedTimer->start(1000);
     hangTimer->start();
     emit downloadProgress(downloadId, downloadedBytes, totalBytes);
+    pumpChunks();
 }
 
 void ChunkedDownloader::cancel() {
@@ -1228,6 +1454,8 @@ void ChunkedDownloader::onHangTimer() {
     for (ChunkState& chunk : chunks) {
         if (chunk.reply && !chunk.error) {
             chunk.error = true;
+            chunk.retryable = true;
+            chunk.retryAfterMs = -1;
             chunk.errorMessage = tr("Chunk timed out (no data received for 90s)");
             toAbort.append(chunk.reply);
         }

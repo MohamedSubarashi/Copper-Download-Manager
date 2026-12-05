@@ -1,6 +1,7 @@
 #include "core/DownloadManager.h"
 #include "core/ChunkedDownloader.h"
 #include "utils/Logger.h"
+#include "utils/DownloadSettings.h"
 #include "utils/TrackNumber.h"
 #include "utils/Aria2cManager.h"
 #include "utils/YtDlpManager.h"
@@ -127,28 +128,13 @@ bool DownloadManager::fileFormatFilterEnabled() {
     return DatabaseManager::instance().getSetting("formatFilterEnabled", "true") == "true";
 }
 
-bool DownloadManager::captureMinSizeEnabled() {
-    return DatabaseManager::instance().getSetting("captureMinSizeEnabled", "true") == "true";
-}
-
-double DownloadManager::captureMinSizeMb() {
-    double mb = DatabaseManager::instance().getSetting("captureMinSizeMb", "5").toDouble();
-    if (mb < 0) mb = 0;
-    if (mb > 1048576) mb = 1048576;  // 1 TB cap; well inside qint64 bytes
-    return mb;
-}
-
-qint64 DownloadManager::captureMinSizeBytes() {
-    return static_cast<qint64>(captureMinSizeMb() * 1024.0 * 1024.0);
-}
-
-bool DownloadManager::skipWebPagesEnabled() {
-    return DatabaseManager::instance().getSetting("skipWebPages", "true") == "true";
-}
-
 bool DownloadManager::isFileFormatAllowed(const QString& url) {
+    return isFileNameFormatAllowed(QUrl(url).path());
+}
+
+bool DownloadManager::isFileNameFormatAllowed(const QString& name) {
     if (!fileFormatFilterEnabled()) return true;
-    QString ext = QFileInfo(QUrl(url).path()).suffix().toLower();
+    QString ext = QFileInfo(name).suffix().toLower();
     if (ext.isEmpty()) return true;
     QStringList exclude = excludeFileFormats();
     if (exclude.contains(ext)) return false;
@@ -196,7 +182,11 @@ int DownloadManager::addDownload(const QString& url, const QString& path, const 
     item.status = "Queued";
     item.isFolder = false;
     item.progress = 0;
-    item.chunks = chunks;
+    // A caller that leaves `chunks` at the default (0) accepts the user's
+    // "Default download chunks" setting. Non-HTTP engines keep the historical
+    // 16. An explicit positive value still wins.
+    const int configuredChunks = DatabaseManager::instance().getSetting("chunks", "16").toInt();
+    item.chunks = DownloadSettings::resolveChunks(type, chunks, configuredChunks);
     item.addedAt = QDateTime::currentDateTime();
     item.speed = 0;
 
@@ -1374,14 +1364,19 @@ void DownloadManager::onChunkFailed(int id, const QString& error) {
     if (!downloads.contains(id)) return;
     DownloadItem& item = downloads[id];
 
-    item.status = "Failed";
-    item.error = error;
-    item.speed = 0;
-
+    // Preserve whether this failure deserves another whole-transfer attempt
+    // (rate limit/5xx/timeout) before the downloader is destroyed. A permanent
+    // 404/403 must not be auto-retried forever.
+    bool retryableFailure = false;
     if (activeChunkedDownloaders.contains(id)) {
+        retryableFailure = activeChunkedDownloaders[id]->lastFailureRetryable();
         activeChunkedDownloaders[id]->deleteLater();
         activeChunkedDownloaders.remove(id);
     }
+
+    item.status = "Failed";
+    item.error = error;
+    item.speed = 0;
 
     DatabaseManager::instance().updateDownload(item);
     Logger::instance().error("Download failed: " + QString::number(id) + " - " + error);
@@ -1393,6 +1388,10 @@ void DownloadManager::onChunkFailed(int id, const QString& error) {
     }
 
     startNextQueued();
+
+    // Automatic retry with backoff for top-level downloads (same as yt-dlp),
+    // but only when the failure was transient.
+    if (item.parentId == -1 && retryableFailure) scheduleRetry(id, error);
 }
 
 void DownloadManager::onChunkSpeed(int id, qint64 spd) {

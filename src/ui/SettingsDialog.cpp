@@ -23,20 +23,36 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QSpinBox>
-#include <QDoubleSpinBox>
 #include <QGridLayout>
 #include <QCoreApplication>
 #include <QDir>
 #include <QSettings>
 #include <QProcess>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QScrollArea>
+#include <QShowEvent>
 
 SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     setWindowTitle(tr("Settings"));
     setWindowIcon(QIcon(":/icons/Settings.png"));
-    resize(980, 560);  // Formats tab uses two columns; give it real width.
+    resize(980, 560);  // Comfortable default; fitToScreen() caps it.
+    fitToScreen();
 
     QVBoxLayout* mainLayout = new QVBoxLayout(this);
     tabWidget = new QTabWidget();
+
+    // Each tab lives in a scroll area so a small or high-DPI screen can show
+    // the whole dialog (and keep Save/Close reachable) instead of clipping it.
+    auto scrollable = [](QWidget* content) -> QScrollArea* {
+        auto* area = new QScrollArea();
+        area->setWidgetResizable(true);
+        area->setFrameShape(QFrame::NoFrame);
+        area->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        area->setMinimumSize(1, 1);
+        area->setWidget(content);
+        return area;
+    };
 
     // General Tab
     QWidget* generalTab = new QWidget();
@@ -108,7 +124,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     generalLayout->addWidget(folderGroup);
 
     generalLayout->addStretch();
-    tabWidget->addTab(generalTab, tr("General"));
+    tabWidget->addTab(scrollable(generalTab), tr("General"));
 
     // Downloads Tab
     QWidget* downloadsTab = new QWidget();
@@ -270,11 +286,11 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     downloadsLayout->addWidget(headersGroup);
 
     downloadsLayout->addStretch();
-    tabWidget->addTab(downloadsTab, tr("Downloads"));
+    tabWidget->addTab(scrollable(downloadsTab), tr("Downloads"));
 
     // Formats Tab (file-format include/exclude filter, applied to every download)
     QWidget* formatsTab = new QWidget();
-    QHBoxLayout* formatsLayout = new QHBoxLayout(formatsTab);
+    QVBoxLayout* formatsLayout = new QVBoxLayout(formatsTab);
 
     QGroupBox* formatFilterGroup = new QGroupBox(tr("File Format Filter"));
     QVBoxLayout* formatFilterLayout = new QVBoxLayout(formatFilterGroup);
@@ -316,44 +332,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     formatFilterHint->setStyleSheet("color: gray; font-size: 11px;");
     formatFilterLayout->addWidget(formatFilterHint);
 
-    QGroupBox* captureFilterGroup = new QGroupBox(tr("Browser Capture Filters"));
-    QVBoxLayout* captureFilterLayout = new QVBoxLayout(captureFilterGroup);
-
-    captureMinSizeCheck = new QCheckBox(tr("Enable minimum-size filter for browser captures"));
-    captureMinSizeCheck->setAccessibleName(tr("Enable minimum-size filter for browser captures"));
-    captureMinSizeCheck->setChecked(DatabaseManager::instance().getSetting("captureMinSizeEnabled", "true") == "true");
-    captureFilterLayout->addWidget(captureMinSizeCheck);
-
-    QLabel* minSizeLabel = new QLabel(tr("Skip files smaller than this size (MB):"));
-    minSizeLabel->setWordWrap(true);
-    minSizeLabel->setBuddy(captureMinSizeSpin = new QDoubleSpinBox());
-    captureMinSizeSpin->setRange(0.0, 1048576.0);  // 1 TB cap
-    captureMinSizeSpin->setDecimals(1);
-    captureMinSizeSpin->setSingleStep(0.5);
-    captureMinSizeSpin->setSuffix(" MB");
-    captureMinSizeSpin->setValue(DatabaseManager::instance().getSetting("captureMinSizeMb", "5").toDouble());
-    captureMinSizeSpin->setAccessibleName(tr("Skip files smaller than this size (MB)"));
-    QHBoxLayout* minSizeRow = new QHBoxLayout();
-    minSizeRow->addWidget(minSizeLabel);
-    minSizeRow->addWidget(captureMinSizeSpin);
-    minSizeRow->addStretch();
-    captureFilterLayout->addLayout(minSizeRow);
-
-    skipWebPagesCheck = new QCheckBox(tr("Don't capture web pages; open them in the browser"));
-    skipWebPagesCheck->setAccessibleName(tr("Don't capture web pages; open them in the browser"));
-    skipWebPagesCheck->setChecked(DatabaseManager::instance().getSetting("skipWebPages", "true") == "true");
-    captureFilterLayout->addWidget(skipWebPagesCheck);
-
-    QLabel* captureFilterHint = new QLabel(tr("Uses a quick HEAD check. Unknown sizes or page types are captured as usual."));
-    captureFilterHint->setWordWrap(true);
-    captureFilterHint->setStyleSheet("color: gray; font-size: 11px;");
-    captureFilterLayout->addWidget(captureFilterHint);
-
     formatsLayout->addWidget(formatFilterGroup);
-    formatsLayout->addWidget(captureFilterGroup);
-    formatsLayout->setStretch(0, 3);
-    formatsLayout->setStretch(1, 2);
-    tabWidget->addTab(formatsTab, tr("Formats"));
+    formatsLayout->addStretch();
+    tabWidget->addTab(scrollable(formatsTab), tr("Formats"));
 
     // Tools Tab
     QWidget* toolsTab = new QWidget();
@@ -453,7 +434,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     });
 
     toolsLayout->addStretch();
-    tabWidget->addTab(toolsTab, tr("Tools"));
+    tabWidget->addTab(scrollable(toolsTab), tr("Tools"));
 
     // Licenses Tab
     QWidget* licensesTab = new QWidget();
@@ -503,7 +484,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
         "Source: https://www.sqlite.org/download.html\n"
     );
     licensesLayout->addWidget(licensesText);
-    tabWidget->addTab(licensesTab, tr("Licenses"));
+    tabWidget->addTab(scrollable(licensesTab), tr("Licenses"));
 
     // System Tab
     QWidget* systemTab = new QWidget();
@@ -590,7 +571,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     systemLayout->addWidget(statsGroup);
 
     systemLayout->addStretch();
-    tabWidget->addTab(systemTab, tr("System"));
+    tabWidget->addTab(scrollable(systemTab), tr("System"));
 
     mainLayout->addWidget(tabWidget);
 
@@ -603,6 +584,29 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     bottomLayout->addWidget(saveBtn);
     bottomLayout->addWidget(closeBtn);
     mainLayout->addLayout(bottomLayout);
+}
+
+void SettingsDialog::fitToScreen() {
+    QScreen* target = parentWidget() ? parentWidget()->screen() : screen();
+    if (!target) target = QGuiApplication::primaryScreen();
+    if (!target) return;
+
+    const QRect available = target->availableGeometry();
+    const int maxW = qMax(320, available.width() - 40);
+    const int maxH = qMax(300, available.height() - 40);
+    setMaximumSize(maxW, maxH);
+    resize(qMin(width(), maxW), qMin(height(), maxH));
+    if (!isVisible()) {
+        move(available.center() - rect().center());
+    }
+}
+
+void SettingsDialog::showEvent(QShowEvent* event) {
+    QDialog::showEvent(event);
+    if (!fittedToScreen) {
+        fittedToScreen = true;
+        fitToScreen();
+    }
 }
 
 QString SettingsDialog::getDownloadPath() const {
@@ -712,9 +716,6 @@ void SettingsDialog::onSave() {
     DatabaseManager::instance().saveSetting("formatFilterEnabled", formatFilterEnabledCheck->isChecked() ? "true" : "false");
     DatabaseManager::instance().saveSetting("formatIncludeExtensions", includeExtensionsEdit->toPlainText());
     DatabaseManager::instance().saveSetting("formatExcludeExtensions", excludeExtensionsEdit->toPlainText());
-    DatabaseManager::instance().saveSetting("captureMinSizeEnabled", captureMinSizeCheck->isChecked() ? "true" : "false");
-    DatabaseManager::instance().saveSetting("captureMinSizeMb", QString::number(captureMinSizeSpin->value(), 'f', 1));
-    DatabaseManager::instance().saveSetting("skipWebPages", skipWebPagesCheck->isChecked() ? "true" : "false");
 
     qint64 speedLimit = (qint64)speedLimitSpin->value() * 1024;
     DownloadManager::instance().setSpeedLimit(speedLimit);

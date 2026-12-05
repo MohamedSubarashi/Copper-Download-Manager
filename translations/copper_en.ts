@@ -2091,26 +2091,6 @@ for magnet links and .torrent files if you wish.</source>
         <source>Copper Download Manager has been unregistered.</source>
         <translation type="unfinished"></translation>
     </message>
-    <message>
-        <source>Browser Capture Filters</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Enable minimum-size filter for browser captures</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Skip files smaller than this size (MB):</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Don't capture web pages; open them in the browser</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Uses a quick HEAD check. Unknown sizes or page types are captured as usual.</source>
-        <translation type="unfinished"></translation>
-    </message>
 </context>
 <context>
     <name>TorrentDetailsDialog</name>

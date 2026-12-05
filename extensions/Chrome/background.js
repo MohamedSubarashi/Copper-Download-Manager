@@ -3,7 +3,7 @@
 // Goal: beat the browser. Cancel downloads synchronously on creation, cache
 // everything aggressively, intercept link clicks in content scripts before the
 // browser handles them, and fail gracefully back to the browser if Copper is
-// unreachable. 1.0.1 forwards page context (cookies, Referer, user agent) for
+// unreachable. The extension forwards page context (cookies, Referer, UA) for
 // authenticated downloads and accepts blob:/data: uploads from content scripts.
 "use strict";
 
@@ -217,6 +217,28 @@ function cleanString(value, max) {
   return typeof value === "string" ? value.slice(0, max || 2048) : "";
 }
 
+function cleanUserAgent(value) {
+  const s = cleanString(value, 512);
+  if (!s || /[\r\n\0]/.test(s)) return "";
+  // The app enforces a 512-byte cap; a multi-byte UA could otherwise pass the
+  // character limit here and still be rejected on the wire.
+  try {
+    if (new TextEncoder().encode(s).length > 512) return "";
+  } catch (e) {}
+  return s;
+}
+
+// downloads.onCreated does not expose the tab's UA, so fall back to the
+// browser's own UA. Sending a real value avoids the app rejecting an empty
+// userAgent while still keeping the field optional on the wire.
+function backgroundUserAgent() {
+  try {
+    return cleanUserAgent(navigator.userAgent);
+  } catch (e) {
+    return "";
+  }
+}
+
 function validPageUrl(value) {
   const s = cleanString(value, 2048);
   return /^https?:\/\//i.test(s) ? s : "";
@@ -293,7 +315,7 @@ function makeTask(url, opts = {}) {
     format: typeof o.format === "string" ? cleanString(o.format, 64) : settings.defaultFormat,
     pageUrl: validPageUrl(o.pageUrl),
     referrer: validPageUrl(o.referrer || o.pageUrl),
-    userAgent: cleanString(o.userAgent, 512),
+    userAgent: cleanUserAgent(o.userAgent) || backgroundUserAgent(),
     headers: sanitizeHeaders(o.headers),
     bypassFilter: !!o.bypassFilter,
     captureCheck: true
@@ -309,7 +331,7 @@ async function contextFor(payload = {}, tab = null, sender = null) {
   return {
     pageUrl,
     referrer: validPageUrl(p.referrer) || pageUrl,
-    userAgent: cleanString(p.userAgent, 512),
+    userAgent: cleanUserAgent(p.userAgent) || backgroundUserAgent(),
     headers: sanitizeHeaders(p.headers),
     tabId: senderTab && senderTab.id
   };
@@ -399,13 +421,16 @@ async function sendToCopper(task, filename = "", path = "", format) {
     path: t.path,
     format: t.format,
     pageUrl: t.pageUrl,
-    referer: t.referrer || t.pageUrl,
-    userAgent: t.userAgent,
     cookies: forwardAuth ? await cookiesForUrl(t.url) : {},
     headers: forwardAuth ? t.headers : {},
     bypassFilter: t.bypassFilter,
     captureCheck: t.captureCheck
   };
+  // Optional context fields are omitted when absent. A normal browser download
+  // may have no page URL, and older app builds rejected an empty userAgent.
+  const referer = t.referrer || t.pageUrl;
+  if (referer) body.referer = referer;
+  if (t.userAgent) body.userAgent = t.userAgent;
 
   const sent = await postWithLaunch("/api/download", body);
   if (sent.res.ok) {
@@ -439,10 +464,12 @@ async function sendBlob(task) {
     path: "",
     data,
     pageUrl: validPageUrl(task.pageUrl),
-    referer: validPageUrl(task.referrer || task.pageUrl),
-    userAgent: cleanString(task.userAgent, 512),
     captureCheck: true
   };
+  const referer = validPageUrl(task.referrer || task.pageUrl);
+  if (referer) body.referer = referer;
+  const userAgent = cleanUserAgent(task.userAgent) || backgroundUserAgent();
+  if (userAgent) body.userAgent = userAgent;
   const res = await httpApi("/api/blob", "POST", body, BLOB_TIMEOUT);
   if (res.ok) {
     rememberResult(true, "blob");
